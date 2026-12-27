@@ -532,6 +532,13 @@ impl PhysicalActor {
             Ok(())
         }
         .await;
+        if let Err(err) = &outcome {
+            tracing::warn!(
+                target: "session",
+                "[session] session={} actor loop exited with error: {err:#}",
+                self.session.log_id()
+            );
+        }
         for connection in self.connections.values_mut() {
             if let Some(channel) = &connection.channel {
                 channel.notify_closed("connection closed".into());

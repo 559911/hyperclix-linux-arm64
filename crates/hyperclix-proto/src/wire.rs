@@ -19,6 +19,10 @@ pub mod features {
 }
 
 pub fn mesh(kind: u8, data: &[u8]) -> Vec<u8> {
+    // Length is a u16 in the wire format; a wrap-around would produce a frame
+    // that `unmesh` always rejects. All current callers encode frames well below
+    // 64 KiB, so assert the invariant in debug builds.
+    debug_assert!(data.len() + 4 <= u16::MAX as usize, "mesh frame exceeds u16 length");
     let mut out = Vec::with_capacity(data.len() + 4);
     out.push((kind << 3) | 1);
     out.push(4);

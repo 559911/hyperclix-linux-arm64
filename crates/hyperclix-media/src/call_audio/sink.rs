@@ -133,6 +133,11 @@ impl SinkRtspState {
             .cloned()
             .unwrap_or_else(|| "1".into());
         if msg.start.starts_with("RTSP/") {
+            // Bound the pending CSeq map: unanswered requests must not grow it
+            // without limit if the peer sends periodic OPTIONS keepalives.
+            if self.sent.len() > 64 {
+                self.sent.clear();
+            }
             let id: u32 = cseq.parse().unwrap_or(0);
             if let Some(method) = self.sent.remove(&id) {
                 if method == "SETUP" {
@@ -179,15 +184,20 @@ impl SinkRtspState {
                     "",
                 )
                 .await?;
-                rtsp_request(
-                    socket,
-                    &mut self.seq,
-                    &mut self.sent,
-                    "OPTIONS",
-                    "*",
-                    vec![("Require", "org.wfa.wfd1.0".into())],
-                )
-                .await?;
+                // Only challenge with our own OPTIONS once; a peer sending
+                // periodic OPTIONS keepalives must not make us emit one per
+                // keepalive and grow `sent` indefinitely.
+                if self.sent.is_empty() {
+                    rtsp_request(
+                        socket,
+                        &mut self.seq,
+                        &mut self.sent,
+                        "OPTIONS",
+                        "*",
+                        vec![("Require", "org.wfa.wfd1.0".into())],
+                    )
+                    .await?;
+                }
             }
             "GET_PARAMETER" => {
                 let mut body = String::new();

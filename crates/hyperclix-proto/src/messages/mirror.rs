@@ -50,14 +50,24 @@ pub struct FrameDecoder {
 
 impl FrameDecoder {
     pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Frame>> {
+        const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+        // Bound the accumulated buffer as well as individual frame size so a
+        // stream of oversized/invalid frames cannot grow memory without limit.
+        // Allow room for one partial frame plus one full frame's incoming data.
+        ensure!(
+            self.buffer.len() + data.len() <= 2 * MAX_FRAME_SIZE + 5,
+            "Mirror decode buffer exceeds protocol limit"
+        );
         self.buffer.extend_from_slice(data);
         let mut out = Vec::new();
         while self.buffer.len() >= 5 {
             let size = u32::from_le_bytes(self.buffer[1..5].try_into()?) as usize;
-            ensure!(
-                size <= 16 * 1024 * 1024,
-                "Mirror payload exceeds protocol limit"
-            );
+            if size > MAX_FRAME_SIZE {
+                // Drop the corrupt stream state instead of leaving the buffer
+                // poisoned so every subsequent feed fails forever.
+                self.buffer.clear();
+                anyhow::bail!("Mirror payload exceeds protocol limit");
+            }
             if self.buffer.len() < 5 + size {
                 break;
             }
@@ -403,5 +413,18 @@ mod tests {
         encode_key(1, WireType::Varint, &mut raw);
         encode_varint(42, &mut raw);
         assert!(decode_relay_application(&raw).is_err());
+    }
+
+    #[test]
+    fn frame_decoder_recovers_after_oversized_frame() {
+        let mut dec = FrameDecoder::default();
+        let mut oversized = vec![0u8; 5];
+        oversized[1..5].copy_from_slice(&(17 * 1024 * 1024u32).to_le_bytes());
+        assert!(dec.feed(&oversized).is_err());
+        assert!(dec.buffer.is_empty(), "decoder buffer must be cleared on oversize");
+        // A valid frame afterward must still decode.
+        let valid = ScreenCommand::Desktop.encode();
+        let frames = dec.feed(&valid).unwrap();
+        assert_eq!(frames.len(), 1);
     }
 }

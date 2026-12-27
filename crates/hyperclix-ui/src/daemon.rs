@@ -8,7 +8,11 @@ use hyperclix_ipc::{
     SessionSummary, TransferSignalDto, actions, process, signals,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, Manager};
 use zbus::Proxy;
 
@@ -66,9 +70,15 @@ pub(crate) fn spawn_signal_forwarder(
     app: AppHandle,
     client: DaemonClient,
     daemon_slot: Arc<tokio::sync::Mutex<Option<DaemonClient>>>,
+    forwarder_started: Arc<AtomicBool>,
     video: Arc<VideoServer>,
 ) {
     tauri::async_runtime::spawn(async move {
+        // This task owns the forwarder_started flag for the lifetime of `client`.
+        // If `hyperclixd` leaves the bus, reset the flag and exit so the next
+        // `require_daemon()` spawns a fresh forwarder subscribed to the new daemon.
+        // Otherwise the stale D-Bus AddMatch keeps listening to the old unique
+        // name and all signals freeze after a daemon restart.
         loop {
             let proxy = match Proxy::new(
                 client.connection(),
@@ -107,9 +117,11 @@ pub(crate) fn spawn_signal_forwarder(
                         Some(None) => {
                             tracing::warn!("[ui] hyperclixd left Session D-Bus; invalidating cached client");
                             *daemon_slot.lock().await = None;
+                            forwarder_started.store(false, Ordering::Release);
                             let closed = video.close_all().await;
                             close_viewer_windows(&app, &closed);
                             let _ = app.emit(events::SESSIONS, Vec::<SessionSummary>::new());
+                            return;
                         }
                         Some(Some(_)) => {
                             let _ = app.emit(events::DAEMON_RECONNECTED, ());

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Camera } from 'lucide-react';
 import type { AppConfig, SessionSummary } from '../lib/api';
 import { WindowControls } from '../components/WindowControls';
@@ -33,10 +33,20 @@ export function CameraView({
   const [resolution, setResolution] = useState<'720p' | '1080p'>('720p');
   const [cameraNameDraft, setCameraNameDraft] = useState(config.virtual_camera_name);
   const [opening, setOpening] = useState(false);
+  const openingTimer = useRef<number | null>(null);
 
   useEffect(() => {
     setCameraNameDraft(config.virtual_camera_name);
   }, [config.virtual_camera_name]);
+
+  useEffect(
+    () => () => {
+      if (openingTimer.current !== null) {
+        window.clearTimeout(openingTimer.current);
+      }
+    },
+    [],
+  );
 
   const commitCameraName = () => {
     const trimmed = cameraNameDraft.trim() || 'HyperClix Camera';
@@ -78,7 +88,13 @@ export function CameraView({
               setOpening(true);
               const name = commitCameraName();
               onOpenCamera(cameraId, width, height, name);
-              window.setTimeout(() => setOpening(false), 2500);
+              if (openingTimer.current !== null) {
+                window.clearTimeout(openingTimer.current);
+              }
+              openingTimer.current = window.setTimeout(() => {
+                setOpening(false);
+                openingTimer.current = null;
+              }, 2500);
             }}
             className="ln-btn-primary px-3 py-1 text-xs flex items-center gap-1.5"
           >

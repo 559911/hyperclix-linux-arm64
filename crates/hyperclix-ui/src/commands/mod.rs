@@ -28,7 +28,7 @@ pub(crate) struct UiState {
     pub app: AppHandle,
     pub daemon: Arc<Mutex<Option<DaemonClient>>>,
     pub daemon_init: Mutex<()>,
-    pub forwarder_started: AtomicBool,
+    pub forwarder_started: Arc<AtomicBool>,
     pub video: Arc<VideoServer>,
     pub config: Mutex<AppConfig>,
 }
@@ -51,6 +51,7 @@ impl UiState {
                 self.app.clone(),
                 client.clone(),
                 self.daemon.clone(),
+                self.forwarder_started.clone(),
                 self.video.clone(),
             );
         }

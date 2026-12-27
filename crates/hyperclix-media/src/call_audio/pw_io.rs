@@ -129,6 +129,20 @@ impl Drop for PaStreamHandle {
     }
 }
 
+/// Stops the background OS thread if an async `start()` is cancelled before it
+/// hands ownership of `stopped` to a `PaStreamHandle`.
+struct CancelStop {
+    stopped: Arc<AtomicBool>,
+    armed: bool,
+}
+impl Drop for CancelStop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// PulseAudio voice call playback stream (S16LE 16 kHz mono -> host default sink).
 pub struct CallAudioOutput {
     ring: Arc<Mutex<VecDeque<u8>>>,
@@ -145,6 +159,10 @@ impl CallAudioOutput {
         let stopped_cb = Arc::clone(&stopped);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let (done_tx, done_rx) = std_mpsc::channel();
+        let mut cancel = CancelStop {
+            stopped: Arc::clone(&stopped),
+            armed: true,
+        };
 
         let thread = thread::Builder::new()
             .name("hyperclix-call-out".into())
@@ -199,6 +217,7 @@ impl CallAudioOutput {
         ready_rx
             .await
             .context("PulseAudio playback init interrupted")??;
+        cancel.armed = false;
         drop(thread);
         Ok(Self {
             ring,
@@ -232,6 +251,10 @@ impl CallAudioInput {
         let stopped_cb = Arc::clone(&stopped);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let (done_tx, done_rx) = std_mpsc::channel();
+        let mut cancel = CancelStop {
+            stopped: Arc::clone(&stopped),
+            armed: true,
+        };
 
         let thread = thread::Builder::new()
             .name("hyperclix-call-in".into())
@@ -283,6 +306,7 @@ impl CallAudioInput {
         ready_rx
             .await
             .context("PulseAudio capture init interrupted")??;
+        cancel.armed = false;
         drop(thread);
         Ok((
             Self {

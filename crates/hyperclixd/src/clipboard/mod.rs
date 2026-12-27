@@ -90,7 +90,10 @@ impl EchoTracker {
                     self.current_echo_fps = entry.echo_fps.clone();
                 }
             }
-            self.pending_remote.drain(..idx);
+            // Only drop entries that were already observed: an earlier remote
+            // write may still be waiting for its echo (out-of-order delivery),
+            // and draining it here would let stale content re-publish later.
+            self.pending_remote.retain(|e| !e.observed);
             return true;
         }
         self.current_primary.as_deref() == Some(fp)

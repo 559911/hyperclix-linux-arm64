@@ -7,7 +7,7 @@ use crate::{
     protocol::messages::media::{self, MAGIC, MediaPacket},
     transport::kcp::Kcp,
 };
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
@@ -143,6 +143,7 @@ impl PhysicalActor {
             associated: false,
             pending_ready: None,
             fragments: BTreeMap::new(),
+            fragments_at: Instant::now(),
             started: Instant::now(),
         };
         tokio::spawn(async move {
@@ -182,8 +183,16 @@ struct MediaActor {
     associated: bool,
     pending_ready: Option<ServerReadyGate>,
     fragments: BTreeMap<u16, Vec<u8>>,
+    fragments_at: Instant,
     started: Instant,
 }
+
+/// Bounds on SDK fragment reassembly: a malformed/h malicious packet declares
+/// `count` and `index` in plaintext, so both the entry count and buffered bytes
+/// must be capped to prevent unbounded memory growth on a single media channel.
+const MAX_SDK_FRAGMENTS: usize = 4096;
+const MAX_SDK_REASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SDK_FRAGMENT_AGE: Duration = Duration::from_secs(5);
 impl MediaActor {
     fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>> {
         media::encrypt(&self.key, plain)
@@ -232,7 +241,7 @@ impl MediaActor {
             tokio::select! {
                 _=tick.tick()=>{},
                 _=heartbeat.tick()=>{if self.associated&&self.channel.service()=="com.xiaomi.mirror:cast"{self.kcp.send(&self.encrypt(&media::application_data(&[0,0,0,0,0]))?)?;}},
-                packet=self.socket.recv_from(&mut buffer)=>{let(n,source)=packet?;if source.ip()!=std::net::IpAddr::V4(self.peer_ip)||self.peer.is_some_and(|p|p!=source){tracing::debug!(target:"session","[session] ignored SDK packet full={} from {source} (expected peer={}, bound={:?}, len={})",self.full,self.peer_ip,self.peer,n);continue;}self.peer=Some(source);self.kcp.input(&buffer[..n])?;},
+                packet=self.socket.recv_from(&mut buffer)=>{let(n,source)=packet?;if source.ip()!=std::net::IpAddr::V4(self.peer_ip)||self.peer.is_some_and(|p|p!=source){tracing::debug!(target:"session","[session] ignored SDK packet full={} from {source} (expected peer={}, bound={:?}, len={})",self.full,self.peer_ip,self.peer,n);continue;}self.peer=Some(source);if let Err(err)=self.kcp.input(&buffer[..n]){tracing::warn!(target:"session","[session] ignoring invalid SDK KCP datagram full={}: {err:#}",self.full);}},
                 command=self.commands.recv()=>{match command{
                     Some(MediaCommand::Send(data,reply))=>{
                         let result=self.encrypt(&data).and_then(|packet|self.kcp.send(&packet));
@@ -249,22 +258,66 @@ impl MediaActor {
                 let clear = if packet.starts_with(&MAGIC) {
                     packet
                 } else {
-                    let fragment = media::fragment(&packet)?.context("invalid SDK fragment")?;
-                    let piece = aes_decrypt(&self.key, fragment.ciphertext)?;
-                    if fragment.index == 0 {
+                    let fragment = match media::fragment(&packet) {
+                        Ok(Some(f)) => f,
+                        Ok(None) => unreachable!("non-MAGIC packet always yields a fragment"),
+                        Err(err) => {
+                            tracing::warn!(target: "session", "[session] invalid SDK fragment header: {err:#}");
+                            continue;
+                        }
+                    };
+                    if fragment.count == 0
+                        || fragment.index >= fragment.count
+                        || fragment.count as usize > MAX_SDK_FRAGMENTS
+                    {
+                        tracing::warn!(
+                            target: "session",
+                            "[session] dropping out-of-range SDK fragment index={} count={}",
+                            fragment.index,
+                            fragment.count
+                        );
+                        continue;
+                    }
+                    let piece = match aes_decrypt(&self.key, fragment.ciphertext) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            tracing::warn!(target: "session", "[session] SDK fragment decrypt failed: {err:#}");
+                            continue;
+                        }
+                    };
+                    // Discard stale partial reassemblies (e.g. a dropped fragment
+                    // from an older frame) so abandoned sequences cannot linger.
+                    if fragment.index == 0
+                        || self.fragments_at.elapsed() > MAX_SDK_FRAGMENT_AGE
+                    {
                         self.fragments.clear();
+                    }
+                    self.fragments_at = Instant::now();
+                    let buffered_bytes: usize = self.fragments.values().map(Vec::len).sum();
+                    if buffered_bytes + piece.len() > MAX_SDK_REASSEMBLY_BYTES {
+                        tracing::warn!(target: "session", "[session] dropping SDK fragment: reassembly byte limit exceeded");
+                        self.fragments.clear();
+                        continue;
                     }
                     self.fragments.insert(fragment.index, piece);
                     if self.fragments.len() != fragment.count as usize {
                         continue;
                     }
                     let mut out = Vec::new();
+                    let mut complete = true;
                     for index in 0..fragment.count {
-                        out.extend(
-                            self.fragments
-                                .remove(&index)
-                                .context("missing SDK fragment sequence")?,
-                        );
+                        match self.fragments.remove(&index) {
+                            Some(piece) => out.extend(piece),
+                            None => {
+                                tracing::warn!(target: "session", "[session] missing SDK fragment {index}/{}", fragment.count);
+                                complete = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !complete {
+                        self.fragments.clear();
+                        continue;
                     }
                     out
                 };

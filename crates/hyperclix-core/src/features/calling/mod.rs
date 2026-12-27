@@ -345,18 +345,24 @@ impl Inner {
             .await
             .context("open phone relayPhoneCall channel")?;
         let mut rx = ch.subscribe();
-        ch.send(encoded.as_bytes()).await?;
-        let reply = tokio::time::timeout(Duration::from_secs(10), async {
-            match rx.recv().await? {
-                ChannelEvent::Data(data) => Ok::<Vec<u8>, anyhow::Error>(data),
-                ChannelEvent::Closed(reason) => {
-                    anyhow::bail!("relayPhoneCall closed before reply: {reason}");
+        // Always close the short-lived channel, including on send/timeout errors,
+        // so failed dials/cleanups do not leak SDK channels on the phone.
+        let reply = async {
+            ch.send(encoded.as_bytes()).await?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                match rx.recv().await? {
+                    ChannelEvent::Data(data) => Ok::<Vec<u8>, anyhow::Error>(data),
+                    ChannelEvent::Closed(reason) => {
+                        anyhow::bail!("relayPhoneCall closed before reply: {reason}");
+                    }
                 }
-            }
-        })
-        .await
-        .context("timed out waiting for phone relay response")??;
+            })
+            .await
+            .context("timed out waiting for phone relay response")?
+        }
+        .await;
         let _ = ch.close().await;
+        let reply = reply?;
         tracing::debug!("[calling] relayPhoneCall reply ({} B)", reply.len());
         Ok(std::str::from_utf8(&reply)
             .ok()

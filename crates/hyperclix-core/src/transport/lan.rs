@@ -142,7 +142,9 @@ impl Link for LanLink {
                     let packets = std::mem::take(&mut self.pending_in);
                     let mut state = self.state.lock().await;
                     for packet in packets {
-                        state.kcp.input(&packet)?;
+                        if let Err(err) = state.kcp.input(&packet) {
+                            tracing::warn!(target: "transport", "ignoring invalid KCP datagram: {err:#}");
+                        }
                     }
                     continue;
                 }
@@ -151,14 +153,18 @@ impl Link for LanLink {
                         .recv()
                         .await
                         .ok_or_else(|| anyhow::anyhow!("inbound LAN channel closed"))?;
-                    self.state.lock().await.kcp.input(&packet)?;
+                    if let Err(err) = self.state.lock().await.kcp.input(&packet) {
+                        tracing::warn!(target: "transport", "ignoring invalid KCP datagram: {err:#}");
+                    }
                     continue;
                 }
                 let (count, source) = self.socket.recv_from(&mut self.recv_buf).await?;
                 if source != self.peer {
                     continue;
                 }
-                self.state.lock().await.kcp.input(&self.recv_buf[..count])?;
+                if let Err(err) = self.state.lock().await.kcp.input(&self.recv_buf[..count]) {
+                    tracing::warn!(target: "transport", "ignoring invalid KCP datagram: {err:#}");
+                }
             }
         })
     }

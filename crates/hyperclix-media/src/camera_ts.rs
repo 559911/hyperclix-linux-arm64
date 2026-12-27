@@ -97,6 +97,16 @@ impl PreviewTsDecoder {
             return Ok(result);
         }
         self.pending.extend_from_slice(data);
+        // Cap the partial-TS buffer and resync on 0x47 when an unaligned stream
+        // would otherwise grow without bound and never yield a complete packet.
+        const MAX_PENDING_TS: usize = 64 * 1024;
+        if self.pending.len() > MAX_PENDING_TS {
+            let sync = self.pending.iter().position(|&b| b == 0x47).unwrap_or(0);
+            self.pending.drain(..sync);
+            if self.pending.len() > MAX_PENDING_TS {
+                self.pending.clear();
+            }
+        }
         let aligned = (self.pending.len() / 188) * 188;
         let mut idx = 0;
         while idx < aligned {

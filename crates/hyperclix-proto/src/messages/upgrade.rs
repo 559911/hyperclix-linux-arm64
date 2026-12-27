@@ -82,7 +82,7 @@ impl UpgradeOffer {
                 .map(|entry| entry.role_pair_type())
                 .unwrap_or(0);
             ensure!(value != 0, "phone did not return P2P role pair type");
-            Some(value as u32)
+            Some(u32::try_from(value).context("P2P role pair type out of range")?)
         } else {
             None
         };

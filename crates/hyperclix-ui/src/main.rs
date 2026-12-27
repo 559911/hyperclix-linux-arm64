@@ -69,7 +69,7 @@ fn main() {
                 app: handle.clone(),
                 daemon: daemon_cell,
                 daemon_init: Mutex::new(()),
-                forwarder_started: AtomicBool::new(false),
+                forwarder_started: Arc::new(AtomicBool::new(false)),
                 video,
                 config: Mutex::new(initial_config),
             });

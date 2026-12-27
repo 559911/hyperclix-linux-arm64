@@ -121,10 +121,20 @@ pub(super) async fn wfd(
     let mut last_rtcp_rr = std::time::Instant::now();
     const RTCP_RR_INTERVAL: Duration = Duration::from_secs(2);
     const RTSP_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+    let mut udp_err_streak = 0u32;
     let result = async {
     loop {
         if control.stopped.load(Ordering::Acquire) {
             break;
+        }
+        // If both UDP sockets keep failing immediately, `select!` would spin at
+        // 100% CPU and starve RTSP/keyframe handling. Back off, and bail out on
+        // a persistent socket error.
+        if udp_err_streak > 0 {
+            tokio::time::sleep(Duration::from_millis(10 * udp_err_streak.min(10) as u64)).await;
+            if udp_err_streak >= 60 {
+                anyhow::bail!("RTP/RTCP receive failed repeatedly");
+            }
         }
         // IDR SET_PARAMETER responses are optional; without pruning, unanswered
         // CSeq entries accumulate indefinitely in the sent map over long casts.
@@ -145,18 +155,28 @@ pub(super) async fn wfd(
                 ("CSeq", rtsp_state.sequence.to_string()),
                 ("Session", session.clone()),
             ];
-            tokio::time::timeout(
+            // An IDR request is advisory: a stalled phone receive window must not
+            // tear down the whole cast. Warn and drop its CSeq entry instead.
+            match tokio::time::timeout(
                 RTSP_SEND_TIMEOUT,
                 rtsp_send(&mut socket, &request, &headers, "wfd_idr_request\r\n"),
             )
             .await
-            .context("RTSP keyframe send timed out")?
-            .context("RTSP keyframe send failed")?;
-            tracing::info!(
-                "[media={:p}] RTSP keyframe requested: cseq={} session={session}",
-                Arc::as_ptr(&control),
-                rtsp_state.sequence
-            );
+            {
+                Ok(Ok(())) => tracing::info!(
+                    "[media={:p}] RTSP keyframe requested: cseq={} session={session}",
+                    Arc::as_ptr(&control),
+                    rtsp_state.sequence
+                ),
+                Ok(Err(err)) => {
+                    tracing::warn!("[media={:p}] RTSP keyframe send failed (continuing): {err:#}", Arc::as_ptr(&control));
+                    rtsp_state.sent.remove(&rtsp_state.sequence);
+                }
+                Err(_) => {
+                    tracing::warn!("[media={:p}] RTSP keyframe send timed out (continuing)", Arc::as_ptr(&control));
+                    rtsp_state.sent.remove(&rtsp_state.sequence);
+                }
+            }
         }
         tokio::select! {
             _ = control.wait_stopped() => { break; }
@@ -173,6 +193,7 @@ pub(super) async fn wfd(
                 let (n, sender) = match packet {
                     Ok(v) => v,
                     Err(err) => {
+                        udp_err_streak = udp_err_streak.saturating_add(1);
                         tracing::warn!(
                             "[media={:p}] RTP recv_from error (ignoring): {err}",
                             Arc::as_ptr(&control)
@@ -180,6 +201,7 @@ pub(super) async fn wfd(
                         continue;
                     }
                 };
+                udp_err_streak = 0;
                 if sender.ip() != IpAddr::V4(peer) {
                     continue;
                 }
@@ -199,6 +221,7 @@ pub(super) async fn wfd(
                 let (_, sender) = match packet {
                     Ok(v) => v,
                     Err(err) => {
+                        udp_err_streak = udp_err_streak.saturating_add(1);
                         tracing::warn!(
                             "[media={:p}] RTCP recv_from error (ignoring): {err}",
                             Arc::as_ptr(&control)
@@ -206,6 +229,7 @@ pub(super) async fn wfd(
                         continue;
                     }
                 };
+                udp_err_streak = 0;
                 if sender.ip() != IpAddr::V4(peer) {
                     continue;
                 }

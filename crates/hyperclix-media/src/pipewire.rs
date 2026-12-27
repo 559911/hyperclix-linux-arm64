@@ -48,6 +48,7 @@ struct LoopInit {
     height: u32,
     preferred: VideoPixelFormat,
     streaming: Arc<AtomicBool>,
+    frame_pending: Arc<AtomicBool>,
     latest: Arc<Mutex<FrameSlot>>,
     rx: pw::channel::Receiver<PwCommand>,
     ready_tx: mpsc::SyncSender<Result<()>>,
@@ -57,6 +58,7 @@ pub(super) struct VirtualCamera {
     pub(super) width: u32,
     pub(super) height: u32,
     streaming: Arc<AtomicBool>,
+    frame_pending: Arc<AtomicBool>,
     latest: Arc<Mutex<FrameSlot>>,
     tx: pw::channel::Sender<PwCommand>,
     thread: Option<JoinHandle<()>>,
@@ -75,6 +77,7 @@ impl VirtualCamera {
             other => other.to_owned(),
         };
         let streaming = Arc::new(AtomicBool::new(false));
+        let frame_pending = Arc::new(AtomicBool::new(false));
         let latest = Arc::new(Mutex::new(FrameSlot::default()));
         let (tx, rx) = pw::channel::channel::<PwCommand>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
@@ -85,6 +88,7 @@ impl VirtualCamera {
             height,
             preferred,
             streaming: Arc::clone(&streaming),
+            frame_pending: Arc::clone(&frame_pending),
             latest: Arc::clone(&latest),
             rx,
             ready_tx,
@@ -99,6 +103,7 @@ impl VirtualCamera {
                 width,
                 height,
                 streaming,
+                frame_pending,
                 latest,
                 tx,
                 thread: Some(thread),
@@ -126,7 +131,11 @@ impl VirtualCamera {
             slot.data.clear();
             slot.data.extend_from_slice(packed);
         }
-        let _ = self.tx.send(PwCommand::Frame);
+        // Coalesce frame notifications: `latest` already holds the newest frame,
+        // so at most one pending `Frame` command needs to be queued.
+        if !self.frame_pending.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send(PwCommand::Frame);
+        }
     }
 }
 
@@ -155,6 +164,7 @@ fn run_pw_loop_inner(init: LoopInit) -> Result<()> {
         height,
         preferred,
         streaming,
+        frame_pending,
         latest,
         rx,
         ready_tx,
@@ -238,6 +248,7 @@ fn run_pw_loop_inner(init: LoopInit) -> Result<()> {
     let mainloop_cmd = mainloop.clone();
     let _attached = rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCommand::Frame => {
+            frame_pending.store(false, Ordering::Release);
             let _ = stream.trigger_process();
         }
         PwCommand::Quit => {

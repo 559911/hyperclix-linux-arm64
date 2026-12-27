@@ -135,6 +135,9 @@ export function useViewerStream({ streamId, canvasRef, stageRef }: UseViewerStre
       ws = new WebSocket(boot.ws_url);
       ws.binaryType = 'arraybuffer';
       ws.onmessage = (event) => {
+        // Frames queued before cleanup can still fire after `disposed`; ignore
+        // them so we never create a new WebGL renderer with no owner to dispose it.
+        if (disposed) return;
         if (typeof event.data === 'string') {
           try {
             const s = JSON.parse(event.data) as ViewerStats;

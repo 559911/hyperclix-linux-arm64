@@ -23,7 +23,10 @@ use tokio::{
 };
 
 const KCP_CONV_LE: [u8; 4] = [0x78, 0x56, 0x34, 0x12];
-type PeerSenders = Arc<Mutex<HashMap<SocketAddr, mpsc::UnboundedSender<Vec<u8>>>>>;
+type PeerSenders = Arc<Mutex<HashMap<SocketAddr, (u64, mpsc::UnboundedSender<Vec<u8>>)>>>;
+/// Upper bound on concurrent passive LAN peers: prevents spoofed-source UDP
+/// floods from spawning unbounded accept tasks / senders.
+const MAX_PASSIVE_PEERS: usize = 32;
 
 pub(crate) fn spawn(daemon: HyperClixDaemon) {
     tokio::spawn(async move {
@@ -119,6 +122,7 @@ async fn run_listener(daemon: HyperClixDaemon, default_local_ip: Ipv4Addr) -> an
         "[inbound] listening on UDP 0.0.0.0:{LAN_INBOUND_PORT} (local_ip={default_local_ip})"
     );
     let peers: PeerSenders = Arc::new(Mutex::new(HashMap::new()));
+    let mut next_peer_token: u64 = 1;
     let mut buf = vec![0u8; 65535];
     loop {
         let (n, src) = socket.recv_from(&mut buf).await?;
@@ -131,7 +135,7 @@ async fn run_listener(daemon: HyperClixDaemon, default_local_ip: Ipv4Addr) -> an
         let packet = &buf[..n];
         {
             let mut map = peers.lock().await;
-            if let Some(tx) = map.get(&src) {
+            if let Some((_, tx)) = map.get(&src) {
                 if tx.send(packet.to_vec()).is_ok() {
                     continue;
                 }
@@ -147,15 +151,24 @@ async fn run_listener(daemon: HyperClixDaemon, default_local_ip: Ipv4Addr) -> an
             );
             continue;
         }
+        let token = next_peer_token;
+        next_peer_token = next_peer_token.wrapping_add(1);
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let _ = tx.send(packet.to_vec());
-        peers.lock().await.insert(src, tx);
+        {
+            let mut map = peers.lock().await;
+            if map.len() >= MAX_PASSIVE_PEERS {
+                tracing::debug!("[inbound] passive peer limit reached; ignoring {src}");
+                continue;
+            }
+            map.insert(src, (token, tx));
+        }
         tracing::info!("[inbound] new KCP peer {src} on port {LAN_INBOUND_PORT}; accepting passive Lyra session");
         let daemon = daemon.clone();
         let socket = socket.clone();
         let peers = peers.clone();
         tokio::spawn(async move {
-            accept_peer(daemon, socket, peers, src, peer_ip, default_local_ip, rx).await;
+            accept_peer(daemon, socket, peers, src, peer_ip, default_local_ip, token, rx).await;
         });
     }
 }
@@ -167,6 +180,7 @@ async fn accept_peer(
     src: SocketAddr,
     peer_ip: Ipv4Addr,
     default_local_ip: Ipv4Addr,
+    token: u64,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     let result = async {
@@ -216,7 +230,12 @@ async fn accept_peer(
     if let Err(err) = result {
         tracing::warn!("[inbound] passive session from {src} ended: {err:#}");
     }
-    peers.lock().await.remove(&src);
+    // Only remove our own entry: a replacement session for the same src may
+    // already have inserted a new sender before this task exits.
+    let mut map = peers.lock().await;
+    if map.get(&src).is_some_and(|(t, _)| *t == token) {
+        map.remove(&src);
+    }
 }
 
 impl HyperClixDaemon {

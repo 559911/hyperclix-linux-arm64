@@ -202,6 +202,16 @@ impl AudioTsDemuxer {
             return out;
         }
         self.pending_ts.extend_from_slice(payload);
+        // Cap the partial-TS buffer and resync on 0x47 when an unaligned stream
+        // would otherwise grow without bound and never yield a complete packet.
+        const MAX_PENDING_TS: usize = 64 * 1024;
+        if self.pending_ts.len() > MAX_PENDING_TS {
+            let sync = self.pending_ts.iter().position(|&b| b == TS_SYNC).unwrap_or(0);
+            self.pending_ts.drain(..sync);
+            if self.pending_ts.len() > MAX_PENDING_TS {
+                self.pending_ts.clear();
+            }
+        }
         let aligned = (self.pending_ts.len() / TS_PACKET_LEN) * TS_PACKET_LEN;
         let mut idx = 0;
         while idx < aligned {
@@ -490,5 +500,19 @@ mod tests {
             assert_eq!(decoded.len(), 1);
             assert_eq!(aes_ecb_decrypt(&decoded[0], &key).unwrap(), pcm);
         }
+    }
+
+    #[test]
+    fn demuxer_pending_ts_is_bounded() {
+        let mut demuxer = AudioTsDemuxer::default();
+        // Feed many unaligned 187-byte payloads; pending_ts must stay bounded.
+        for _ in 0..2000 {
+            let _ = demuxer.feed_rtp_payload(&[0x47u8; 187]);
+        }
+        assert!(
+            demuxer.pending_ts.len() <= 64 * 1024,
+            "pending_ts grew unbounded: {}",
+            demuxer.pending_ts.len()
+        );
     }
 }

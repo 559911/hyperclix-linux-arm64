@@ -57,19 +57,23 @@
 
 本项目为个人适配与修复记录，非官方上游分支；上游商标与版权归原作者所有，详见 `LICENSE` 与 `THIRD-PARTY-LICENSES.txt`。
 
-### 稳定性与资源治理（全面审计修复）
-- `session/actor/command.rs::accept_channel`：`waiters` 入队前清理已关闭的 oneshot waiter。修复 `select!` 循环中反复取消 `accept_channel` 导致死 waiter 无界累积、长通话内存持续增长的问题（根因级修复，覆盖 calling/mishare 等所有 accept 调用点）。
-- `features/calling/mod.rs::run_relay_server`：活跃 relayCall 通道仍存活时丢弃迟到的 initiator 通道，不再 `pending.clear()` 并关闭旧通道，避免打断在途 `dial`/`operate` 请求；`hangup`/`reject` 增加 `terminating` 去重标志，防止重复点击连发 `operate`。
-- `call_audio/pw_io.rs`：`PaStreamHandle::drop` 由无超时 `join()` 改为有界 `done` 通道等待（500ms），避免 PulseAudio 挂起时永久阻塞 Tokio worker 线程。
-- `v4l2_cam.rs`：V4L2 输出通知队列由无界 `mpsc::channel` 改为有界 `sync_channel(1)` + `try_send`（`latest` 始终保留最新帧），防止推帧快于设备消费时内存无界增长；`Drop` 改为非阻塞退出。
-- `hyperclixd/src/lan_services.rs`：被动会话 peer 表发送失败时立即移除死条目，避免同一 `IP:port` 重发首包时命中失效 sender。
-
-### 通话音频与虚拟摄像头基础设施
-- `call_audio/pw_io.rs`：宿主真实麦克风/扬声器由 PulseAudio 管理、PipeWire 0.3.19 仅 Dummy 节点，故通话音频本地 I/O 改用 `libpulse-simple`（16kHz/16bit/mono，接口不变）；附实时诊断用例。
-- `hyperclix-media/src/pipewire.rs`：虚拟摄像头缓冲区 `dataType` 改为宿主 PipeWire 0.3.19 兼容的单一 `SPA_DATA_MemPtr` 并去掉 `MAP_BUFFERS`，消除 `invalid memory type 6` 协商失败。
-- `hyperclix-media/src/v4l2_cam.rs` + `decode.rs::CameraSink`：新增 V4L2 (`v4l2loopback`) 输出后端，优先 V4L2、无匹配设备时回退 PipeWire；ABI 经 sysroot gcc 逐字节核对，附单元测试。启用 V4L2 需系统加载 `v4l2loopback` 内核模块（属宿主内核能力，非本代码可绕过）。
+### 稳定性与资源治理（全面审计修复，续）
+- `session/actor/sdk.rs`：SDK 分片重组加 `count<=4096`/`index<count`/64MiB 字节上限/5s 陈旧清理，并对畸形分片头、解密失败、缺失分片改为丢弃+告警而非终止通道（根因级防御 OOM）。
+- `session/actor/receive/mod.rs`、`transport/lan.rs`、`session/actor/sdk.rs`：畸形 mesh/Physical/Logical/DataFrame 与非法 KCP 数据报降级为告警丢弃，避免单个坏包打死整个物理会话。
+- `messages/mirror.rs::FrameDecoder::feed`：帧长与累积缓冲双上限，超限即清空缓冲以恢复（附单测）。
+- `wire.rs::mesh`：加 debug 断言守护 u16 长度不变式。
+- `call_audio/codec.rs::AudioTsDemuxer`、`camera_ts.rs::PreviewTsDecoder`：pending 缓冲 64KiB 上限 + 0x47 同步重搜，防非对齐 RTP 流无界增长与永久失步（附单测）。
+- `pipewire.rs::VirtualCamera::write`：用 `frame_pending` 原子标志合并帧通知，队列上限 1 条。
+- `wfd/mod.rs`：IDR 关键帧发送超时/失败仅告警不终止投屏；RTP/RTCP 连续 recv 错误加退避与上限退出。
+- `call_audio/pw_io.rs`：`CancelStop` 取消守卫，异步 `start()` 被 abort 时置位 `stopped` 防止 OS 线程与 PulseAudio 流泄漏。
+- `features/calling/mod.rs::send_via_phone_channel`：所有退出路径均关闭短时 SDK channel。
+- `hyperclixd/src/clipboard/mod.rs::EchoTracker`：仅清理已观测项，避免乱序回声导致旧内容复活。
+- `hyperclixd/src/lan_services.rs`：被动 peer 加 token 身份与 32 并发上限，防止旧 accept 任务误删新会话与伪造源无界增长。
+- `crates/hyperclix-ui/src/daemon.rs` + `commands/mod.rs`：daemon 重启 owner 消失时复位 `forwarder_started` 并退出旧 forwarder，修复重启后 UI 永久收不到 D-Bus 信号。
+- `ui/src/views/viewer/useViewerStream.ts`：onmessage 开头检查 `disposed`，避免卸载后排队帧创建孤立 WebGL renderer；`CameraView.tsx` 清理打开预览计时器。
+- `call_audio/sink.rs`：RTSP `sent` CSeq 表裁剪与 OPTIONS 去重；`messages/upgrade.rs`：P2P 角色 u64→u32 用 try_from 防截断误判。
 
 ## 验证
-- `cargo test --release --offline --workspace`：全部单元测试通过（含 V4L2 ABI、格式转换、协议与分片重组等）。
+- `cargo test --release --offline --workspace`：121 项单测全部通过（含新增分片/TS 重同步/解码恢复回归测试）。
 - `cargo build --release -p hyperclixd -p hyperclix-ui` + `npm run build`：通过。
 - 实际部署：三路 LAN 会话自连、`CheckEnvironment` 全绿、投屏 cast `status=0`、`status=3` 归零，日志无实质告警。

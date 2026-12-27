@@ -71,12 +71,9 @@ async fn main() -> Result<()> {
     // both spawn `hyperclixd` at nearly the same time. Without a cross-process
     // lock, the loser still registers on D-Bus and loops forever trying to bind
     // the LAN inbound port, burning CPU and spamming mDNS/listener logs.
-    let _daemon_lock = match hyperclix_ipc::process::try_acquire_daemon_lock() {
-        Some(lock) => lock,
-        None => {
-            tracing::info!("[hyperclixd] another daemon instance already holds the lock; exiting");
-            return Ok(());
-        }
+    let Some(_daemon_lock) = hyperclix_ipc::process::try_acquire_daemon_lock() else {
+        tracing::info!("[hyperclixd] another daemon instance already holds the lock; exiting");
+        return Ok(());
     };
 
     let bus = Connection::session()

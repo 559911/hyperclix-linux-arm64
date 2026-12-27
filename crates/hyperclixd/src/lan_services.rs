@@ -168,7 +168,7 @@ async fn run_listener(daemon: HyperClixDaemon, default_local_ip: Ipv4Addr) -> an
         let socket = socket.clone();
         let peers = peers.clone();
         tokio::spawn(async move {
-            accept_peer(daemon, socket, peers, src, peer_ip, default_local_ip, token, rx).await;
+            accept_peer(daemon, socket, peers, src, default_local_ip, token, rx).await;
         });
     }
 }
@@ -178,11 +178,13 @@ async fn accept_peer(
     socket: Arc<UdpSocket>,
     peers: PeerSenders,
     src: SocketAddr,
-    peer_ip: Ipv4Addr,
     default_local_ip: Ipv4Addr,
     token: u64,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
+    let IpAddr::V4(peer_ip) = src.ip() else {
+        return;
+    };
     let result = async {
         let (account, settings) = {
             let st = daemon.state.lock().await;

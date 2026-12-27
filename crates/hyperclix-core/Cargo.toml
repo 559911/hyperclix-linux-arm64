@@ -1,0 +1,54 @@
+[package]
+name = "hyperclix-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "HyperClix Linux account, transport, session and feature library"
+
+[features]
+flatpak = ["hyperclix-ipc/flatpak"]
+
+[dependencies]
+hyperclix-proto.workspace = true
+hyperclix-ipc.workspace = true
+hyperclix-media = { path = "../hyperclix-media", default-features = false, features = ["call-audio"] }
+
+anyhow.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+openssl.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+hex.workspace = true
+uuid.workspace = true
+reqwest.workspace = true
+libc.workspace = true
+flate2.workspace = true
+image.workspace = true
+zbus.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+prost.workspace = true
+bytes.workspace = true
+open.workspace = true
+url.workspace = true
+mime_guess.workspace = true
+netlink-packet-core.workspace = true
+netlink-sys.workspace = true
+mdns-sd.workspace = true
+if-addrs.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio-openssl.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[lints]
+workspace = true

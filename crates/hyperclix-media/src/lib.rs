@@ -25,6 +25,8 @@ pub mod net;
 #[cfg(feature = "decode")]
 mod pipewire;
 #[cfg(feature = "decode")]
+mod v4l2_cam;
+#[cfg(feature = "decode")]
 mod player;
 mod rtsp;
 mod wfd;

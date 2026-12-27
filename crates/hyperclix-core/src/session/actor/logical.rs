@@ -466,6 +466,28 @@ impl PhysicalActor {
                 self.session.log_id(),
                 names
             );
+            let calling_data: Vec<(String, String)> = self
+                .session
+                .inner
+                .peer_services
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| {
+                    k.contains("relayCall")
+                        || k.contains("DistAudio")
+                        || k.contains("publicMetadataVersion")
+                })
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect();
+            if !calling_data.is_empty() {
+                tracing::info!(
+                    target: "session",
+                    "[session] session={} peer calling service data: {:?}",
+                    self.session.log_id(),
+                    calling_data
+                );
+            }
         }
         let lan_ip = device.lan_ip_addr();
         let lan_port = device.lan_port_u16();

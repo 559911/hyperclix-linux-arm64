@@ -130,10 +130,14 @@ async fn run_listener(daemon: HyperClixDaemon, default_local_ip: Ipv4Addr) -> an
         }
         let packet = &buf[..n];
         {
-            let map = peers.lock().await;
+            let mut map = peers.lock().await;
             if let Some(tx) = map.get(&src) {
-                let _ = tx.send(packet.to_vec());
-                continue;
+                if tx.send(packet.to_vec()).is_ok() {
+                    continue;
+                }
+                // The peer task exited and its receiver is gone; drop the dead
+                // entry so this src can establish a fresh passive session.
+                map.remove(&src);
             }
         }
         if packet[..4] != KCP_CONV_LE {

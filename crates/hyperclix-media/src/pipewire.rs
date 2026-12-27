@@ -227,13 +227,12 @@ fn run_pw_loop_inner(init: LoopInit) -> Result<()> {
 
     let fmt_bytes = build_enum_format_pod(width, height, preferred);
     let fmt_pod = Pod::from_bytes(&fmt_bytes).context("invalid PipeWire format pod")?;
+    // Host PipeWire 0.3.19 (module-client-node) only accepts MemPtr buffers for
+    // client-node streams and rejects the MemPtr|MemFd bitmask (6) with
+    // "invalid memory type 6" during buffer negotiation. Use MemPtr-only without
+    // MAP_BUFFERS so the fill callback writes into client-allocated memory.
     stream
-        .connect(
-            Direction::Output,
-            None,
-            StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS,
-            &mut [fmt_pod],
-        )
+        .connect(Direction::Output, None, StreamFlags::DRIVER, &mut [fmt_pod])
         .context("connect PipeWire virtual camera stream")?;
 
     let mainloop_cmd = mainloop.clone();
@@ -407,7 +406,9 @@ fn build_enum_format_pod(width: u32, height: u32, preferred: VideoPixelFormat) -
 
 fn build_buffers_pod(width: u32, height: u32) -> Vec<u8> {
     let size = yuv420_frame_size(width, height) as i32;
-    let data_types = (1 << spa::sys::SPA_DATA_MemPtr) | (1 << spa::sys::SPA_DATA_MemFd);
+    // Match PipeWire 0.3.19's do_port_use_buffers(), which switches on a single
+    // spa_data_type value (1=MemPtr, 2=MemFd, 3=MemMap) rather than a bitmask.
+    let data_types = 1 << spa::sys::SPA_DATA_MemPtr;
     let object = Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
@@ -486,3 +487,4 @@ mod tests {
         assert!(Pod::from_bytes(&bufs).is_some());
     }
 }
+

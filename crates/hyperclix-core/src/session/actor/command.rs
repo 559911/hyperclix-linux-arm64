@@ -349,7 +349,13 @@ impl PhysicalActor {
                     .push_front(channel);
             }
         } else {
-            self.waiters.entry(service).or_default().push_back(reply);
+            // Callers frequently race `accept_channel` inside `select!` loops;
+            // cancelled futures drop their oneshot receiver, leaving a closed
+            // sender in this queue. Prune closed waiters so repeated cancellations
+            // cannot grow the queue without bound.
+            let waiters = self.waiters.entry(service).or_default();
+            waiters.retain(|w| !w.is_closed());
+            waiters.push_back(reply);
         }
     }
 

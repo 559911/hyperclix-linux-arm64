@@ -10,7 +10,7 @@ use crate::{
             RelayDialRequest, RelayFrame, RelayOperateRequest, RelayReleaseRequest, RelayResponse,
             RelayRingRequest, RelayTransferRequest, release_reason, telecom_state,
         },
-        service::{CALL_RELAY_PC, CALL_RELAY_PHONE, TRUST_PAIR},
+        service::{CALL_RELAY_PC, CALL_RELAY_PHONE, CALL_RELAY_PHONE_LONG, TRUST_PAIR},
     },
     session::{Channel, ChannelEvent, Session},
 };
@@ -69,6 +69,8 @@ struct Inner {
     pending: Mutex<HashMap<u32, oneshot::Sender<RelayResponse>>>,
     audio: Arc<Mutex<AudioEndpoints>>,
     mic_muted: Arc<AtomicBool>,
+    /// De-duplicates concurrent `hangup`/`reject` clicks while an `operate` is in flight.
+    terminating: AtomicBool,
     next_method_id: AtomicU32,
     tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
@@ -97,16 +99,27 @@ impl CallController {
             pending: Mutex::new(HashMap::new()),
             audio: Arc::clone(&audio),
             mic_muted: Arc::clone(&mic_muted),
+            terminating: AtomicBool::new(false),
             next_method_id: AtomicU32::new(10_000),
             tasks: std::sync::Mutex::new(Vec::new()),
         });
+        let (initiate_tx, initiate_rx) = tokio::sync::mpsc::channel::<Channel>(1);
         let relay_inner = Arc::downgrade(&inner);
-        let relay_task = tokio::spawn(async move { run_relay_server(relay_inner).await });
+        let relay_task =
+            tokio::spawn(async move { run_relay_server(relay_inner, initiate_rx).await });
+        let initiate_inner = Arc::downgrade(&inner);
+        let initiate_task = tokio::spawn(async move {
+            run_relay_initiator(initiate_inner, initiate_tx).await;
+        });
         let audio_session = session.clone();
         let audio_task = tokio::spawn(async move {
             run_dist_audio_server(audio_session, audio, mic_muted).await;
         });
-        inner.tasks.lock().unwrap().extend([relay_task, audio_task]);
+        inner
+            .tasks
+            .lock()
+            .unwrap()
+            .extend([relay_task, initiate_task, audio_task]);
         spawn_call_state_idle_cleanup(Arc::downgrade(&inner), "startup");
         tracing::info!("[calling] cross-device calling controller started");
         Ok(Self { inner })
@@ -125,14 +138,32 @@ impl CallController {
     }
 
     pub async fn reject(&self) -> Result<()> {
+        if self
+            .inner
+            .terminating
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
         let res = self.send_operate(CallOperate::Reject).await;
         self.clear_call().await;
+        self.inner.terminating.store(false, Ordering::Release);
         res
     }
 
     pub async fn hangup(&self) -> Result<()> {
+        if self
+            .inner
+            .terminating
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
         let res = self.send_operate(CallOperate::Disconnect).await;
         self.clear_call().await;
+        self.inner.terminating.store(false, Ordering::Release);
         res
     }
 
@@ -378,7 +409,7 @@ fn spawn_call_state_idle_cleanup(weak: Weak<Inner>, reason: &'static str) {
     });
 }
 
-async fn run_relay_server(weak: Weak<Inner>) {
+async fn run_relay_server(weak: Weak<Inner>, mut initiate_rx: tokio::sync::mpsc::Receiver<Channel>) {
     let mut active: Option<(Channel, tokio::sync::broadcast::Receiver<ChannelEvent>)> = None;
     loop {
         let Some(inner) = weak.upgrade() else {
@@ -412,6 +443,17 @@ async fn run_relay_server(weak: Weak<Inner>) {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 },
+                initiated = initiate_rx.recv() => {
+                    // An active channel is still alive. A late initiated channel
+                    // (raced with `open_channel`) must not supersede it: doing so
+                    // clears `pending` and closes the old channel, breaking any
+                    // in-flight `dial`/`operate` waiting for a relay response.
+                    if let Some(extra) = initiated {
+                        tracing::debug!("[calling] discarding late initiated relayCall id={}", extra.id());
+                        let _ = extra.close().await;
+                    }
+                    None
+                },
             };
             if let Some(new_ch) = next_channel {
                 tracing::info!("[calling] relayCall channel superseded id={}", new_ch.id());
@@ -425,21 +467,69 @@ async fn run_relay_server(weak: Weak<Inner>) {
                 active = Some((new_ch, new_rx));
             }
         } else {
-            let channel = match session.accept_channel(CALL_RELAY_PC).await {
-                Ok(ch) => ch,
-                Err(err) => {
-                    tracing::debug!("[calling] relayCall accept loop ended: {err:#}");
+            // Accept the phone-initiated `com.windows.phone:relayCall`, or adopt a
+            // channel proactively opened by `run_relay_initiator` on the phone's
+            // `com.android.phone:relayCall` service.
+            let opened = tokio::select! {
+                accepted = session.accept_channel(CALL_RELAY_PC) => match accepted {
+                    Ok(ch) => Some(ch),
+                    Err(err) => {
+                        tracing::debug!("[calling] relayCall accept loop ended: {err:#}");
+                        break;
+                    }
+                },
+                initiated = initiate_rx.recv() => initiated,
+            };
+            if let Some(channel) = opened {
+                tracing::info!("[calling] relayCall channel connected id={}", channel.id());
+                if let Some(old) = inner.relay_channel.lock().await.replace(channel.clone())
+                    && old.id() != channel.id()
+                {
+                    let _ = old.close().await;
+                }
+                let rx = channel.subscribe();
+                active = Some((channel, rx));
+            }
+        }
+    }
+}
+
+/// Periodically open the phone-published `com.android.phone:relayCall` long-lived
+/// signaling channel when no relay channel is active. Some HyperOS builds only
+/// route `ring` / `update_call_state` / `DistAudioService` audio negotiation over
+/// a PC-initiated channel rather than accepting `com.windows.phone:relayCall`.
+async fn run_relay_initiator(
+    weak: Weak<Inner>,
+    tx: tokio::sync::mpsc::Sender<Channel>,
+) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        if inner.relay_channel.lock().await.is_some() {
+            continue;
+        }
+        if inner.session.link_kind().is_none() {
+            continue;
+        }
+        let session = inner.session.clone();
+        match session
+            .open_channel(CALL_RELAY_PHONE_LONG, TRUST_PAIR, session.sdk_platform())
+            .await
+        {
+            Ok(ch) => {
+                tracing::info!(
+                    "[calling] relayCall (phone-published) opened id={}",
+                    ch.id()
+                );
+                if tx.send(ch).await.is_err() {
                     break;
                 }
-            };
-            tracing::info!("[calling] relayCall channel connected id={}", channel.id());
-            if let Some(old) = inner.relay_channel.lock().await.replace(channel.clone())
-                && old.id() != channel.id()
-            {
-                let _ = old.close().await;
             }
-            let rx = channel.subscribe();
-            active = Some((channel, rx));
+            Err(err) => {
+                tracing::debug!("[calling] relayCall phone-published open failed: {err:#}");
+            }
         }
     }
 }

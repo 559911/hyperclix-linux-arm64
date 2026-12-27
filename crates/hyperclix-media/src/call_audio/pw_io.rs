@@ -1,121 +1,138 @@
-//! PipeWire full-duplex 16 kHz / 16-bit mono PCM I/O for cross-device voice calls.
-use super::codec::{CALL_CHANNELS, CALL_FRAME_BYTES, CALL_SAMPLE_RATE};
+//! PulseAudio full-duplex 16 kHz / 16-bit mono PCM I/O for cross-device voice calls.
+//!
+//! The host (Kylin V10) owns the real microphone and speakers through PulseAudio
+//! 13.99.1; its PipeWire 0.3.19 daemon only exposes a `Dummy` node and no audio
+//! devices. Using PipeWire streams for call audio therefore silently connects to
+//! the dummy sink/source (no sound in either direction). We talk to PulseAudio
+//! directly via `libpulse-simple` over the host's Unix socket instead.
+
+use super::codec::{CALL_FRAME_BYTES, CALL_SAMPLE_RATE};
 use crate::Result;
 use anyhow::{Context, anyhow};
-use pipewire as pw;
-use pw::{
-    properties::properties,
-    spa::{
-        param::{
-            ParamType,
-            audio::{AudioFormat, AudioInfoRaw},
-        },
-        pod::{Pod, serialize::PodSerializer},
-        utils::Direction,
-    },
-    stream::{StreamFlags, StreamRc},
-};
 use std::{
     collections::VecDeque,
-    io::Cursor,
+    ffi::c_void,
+    os::raw::c_char,
     sync::{
-        Arc, Mutex, Once,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
     },
-    thread::{self, JoinHandle},
+    thread,
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 
-static PW_AUDIO_INIT: Once = Once::new();
-static PW_NODE_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_PLAYBACK_BUFFER_BYTES: usize = CALL_FRAME_BYTES * 8; // ~160 ms ceiling
 
-enum LoopCmd {
-    Quit,
+// libpulse-simple C ABI (pa_simple opaque handle + pa_sample_spec).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PaSampleSpec {
+    format: u32, // PA_SAMPLE_S16LE = 2
+    rate: u32,
+    channels: u8,
 }
 
-struct PwStreamHandle {
-    quit_tx: pw::channel::Sender<LoopCmd>,
-    thread: Option<JoinHandle<()>>,
+const PA_SAMPLE_S16LE: u32 = 2;
+const PA_STREAM_PLAYBACK: i32 = 1;
+const PA_STREAM_RECORD: i32 = 2;
+
+#[link(name = "pulse-simple")]
+unsafe extern "C" {
+    fn pa_simple_new(
+        server: *const c_char,
+        name: *const c_char,
+        dir: i32,
+        dev: *const c_char,
+        stream_name: *const c_char,
+        ss: *const PaSampleSpec,
+        map: *const c_void,
+        attr: *const c_void,
+        error: *mut i32,
+    ) -> *mut c_void;
+    fn pa_simple_write(
+        s: *mut c_void,
+        data: *const c_void,
+        bytes: usize,
+        error: *mut i32,
+    ) -> i32;
+    fn pa_simple_read(s: *mut c_void, data: *mut c_void, bytes: usize, error: *mut i32) -> i32;
+    fn pa_simple_free(s: *mut c_void);
 }
 
-impl PwStreamHandle {
-    async fn spawn<F>(
-        thread_name: &str,
-        stream_name: &'static str,
-        node_name: &'static str,
-        category: &'static str,
-        direction: Direction,
-        mut on_process: F,
-    ) -> Result<Self>
-    where
-        F: FnMut(&pw::stream::Stream) + Send + 'static,
-    {
-        PW_AUDIO_INIT.call_once(pw::init);
-        let (quit_tx, quit_rx) = pw::channel::channel::<LoopCmd>();
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
-        let seq = PW_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let unique_node_name = format!("{node_name}-{seq}");
-        let thread = thread::Builder::new()
-            .name(thread_name.into())
-            .spawn(move || {
-                let mut ready_tx = Some(ready_tx);
-                if let Err(err) = run_pw_stream(
-                    stream_name,
-                    &unique_node_name,
-                    category,
-                    direction,
-                    quit_rx,
-                    &mut ready_tx,
-                    move |stream| on_process(stream),
-                ) && let Some(tx) = ready_tx.take()
-                {
-                    let _ = tx.send(Err(err));
-                }
-            })
-            .with_context(|| format!("spawn PipeWire thread {thread_name}"))?;
-        match ready_rx.await {
-            Ok(Ok(())) => Ok(Self {
-                quit_tx,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = thread.join();
-                })
-                .await;
-                Err(err)
-            }
-            Err(_) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = thread.join();
-                })
-                .await;
-                Err(anyhow!("PipeWire thread {thread_name} exited unexpectedly"))
-            }
-        }
+fn pa_error(err: i32) -> String {
+    // libpulse error code -> symbolic name (pa_strerror is in libpulse, avoid extra link).
+    match err {
+        -1 => "PA_ERR_ACCESS".into(),
+        -2 => "PA_ERR_COMMAND".into(),
+        -3 => "PA_ERR_INVALID".into(),
+        -4 => "PA_ERR_UNKNOWN".into(),
+        -5 => "PA_ERR_NOENTITY".into(),
+        -6 => "PA_ERR_CONNECTIONREFUSED".into(),
+        -7 => "PA_ERR_PROTOCOL".into(),
+        -8 => "PA_ERR_TIMEOUT".into(),
+        -9 => "PA_ERR_AUTHKEY".into(),
+        -11 => "PA_ERR_INTERNAL".into(),
+        -12 => "PA_ERR_CONNECTIONTERMINATED".into(),
+        -13 => "PA_ERR_KILLED".into(),
+        -14 => "PA_ERR_INVALIDSERVER".into(),
+        -15 => "PA_ERR_MODINITFAILED".into(),
+        -16 => "PA_ERR_BADSTATE".into(),
+        -17 => "PA_ERR_NODATA".into(),
+        -20 => "PA_ERR_TOOLARGE".into(),
+        -24 => "PA_ERR_NOTSUPPORTED".into(),
+        other => format!("PA_ERR({other})"),
     }
 }
 
-impl Drop for PwStreamHandle {
+fn open_pa_stream(dir: i32, stream_name: *const c_char) -> Result<*mut c_void> {
+    let ss = PaSampleSpec {
+        format: PA_SAMPLE_S16LE,
+        rate: CALL_SAMPLE_RATE,
+        channels: 1,
+    };
+    let mut err = 0i32;
+    // SAFETY: all pointers are valid for the call; server/dev/map/attr are NULL (defaults).
+    let handle = unsafe {
+        pa_simple_new(
+            std::ptr::null(),
+            b"HyperClix Call\0".as_ptr() as *const c_char,
+            dir,
+            std::ptr::null(),
+            stream_name,
+            &ss,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut err,
+        )
+    };
+    if handle.is_null() {
+        return Err(anyhow!("PulseAudio pa_simple_new failed: {}", pa_error(err)));
+    }
+    Ok(handle)
+}
+
+struct PaStreamHandle {
+    stopped: Arc<AtomicBool>,
+    done: std_mpsc::Receiver<()>,
+}
+
+impl Drop for PaStreamHandle {
     fn drop(&mut self) {
-        let _ = self.quit_tx.send(LoopCmd::Quit);
-        if let Some(handle) = self.thread.take() {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn_blocking(move || {
-                    let _ = handle.join();
-                });
-            } else {
-                let _ = handle.join();
-            }
-        }
+        self.stopped.store(true, Ordering::Release);
+        // Wait with a bound: normally the reader/writer observes `stopped` within
+        // one 20 ms frame and signals `done`. If PulseAudio is hung, an unbounded
+        // `join()` here would permanently block a tokio worker when dropped from an
+        // aborted call task; time out and detach instead.
+        let _ = self.done.recv_timeout(Duration::from_millis(500));
     }
 }
 
-/// PipeWire voice call playback stream (`media.role=Communication`, S16LE 16 kHz mono).
+/// PulseAudio voice call playback stream (S16LE 16 kHz mono -> host default sink).
 pub struct CallAudioOutput {
     ring: Arc<Mutex<VecDeque<u8>>>,
-    _handle: PwStreamHandle,
+    _handle: PaStreamHandle,
 }
 
 impl CallAudioOutput {
@@ -124,41 +141,71 @@ impl CallAudioOutput {
             MAX_PLAYBACK_BUFFER_BYTES,
         )));
         let ring_cb = Arc::clone(&ring);
-        let handle = PwStreamHandle::spawn(
-            "hyperclix-call-out",
-            "HyperClix Call Speaker",
-            "hyperclix-call-playback",
-            "Playback",
-            Direction::Output,
-            move |stream| {
-                let Some(mut buffer) = stream.dequeue_buffer() else {
-                    return;
-                };
-                let Some(data) = buffer.datas_mut().first_mut() else {
-                    return;
-                };
-                let written = if let Some(dst) = data.data() {
-                    let target = CALL_FRAME_BYTES.min(dst.len()) & !1;
-                    let mut q = ring_cb.lock().unwrap();
-                    let avail = q.len().min(target) & !1;
-                    for byte in &mut dst[..avail] {
-                        *byte = q.pop_front().unwrap_or(0);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_cb = Arc::clone(&stopped);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+        let (done_tx, done_rx) = std_mpsc::channel();
+
+        let thread = thread::Builder::new()
+            .name("hyperclix-call-out".into())
+            .spawn(move || {
+                let _done = done_tx;
+                let mut ready = Some(ready_tx);
+                let handle = match open_pa_stream(PA_STREAM_PLAYBACK, b"HyperClix Call Speaker\0".as_ptr()) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(Err(err));
+                        }
+                        return;
                     }
-                    dst[avail..target].fill(0);
-                    target
-                } else {
-                    0
                 };
-                let chunk = data.chunk_mut();
-                *chunk.offset_mut() = 0;
-                *chunk.stride_mut() = 2;
-                *chunk.size_mut() = written as u32;
-            },
-        )
-        .await?;
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Ok(()));
+                }
+                while !stopped_cb.load(Ordering::Acquire) {
+                    // Zero-filled frame acts as silence during underrun, keeping the audio clock running.
+                    let mut frame = [0u8; CALL_FRAME_BYTES];
+                    {
+                        let mut q = ring_cb.lock().unwrap();
+                        let avail = q.len().min(CALL_FRAME_BYTES);
+                        for b in &mut frame[..avail] {
+                            *b = q.pop_front().unwrap_or(0);
+                        }
+                    }
+                    let mut err = 0i32;
+                    // SAFETY: `handle` is a live pa_simple pointer owned by this thread.
+                    let rc = unsafe {
+                        pa_simple_write(
+                            handle,
+                            frame.as_ptr() as *const c_void,
+                            frame.len(),
+                            &mut err,
+                        )
+                    };
+                    if rc < 0 {
+                        tracing::warn!(
+                            "[call-audio] PulseAudio playback write failed: {}",
+                            pa_error(err)
+                        );
+                        break;
+                    }
+                }
+                // SAFETY: no other thread touches `handle` after join.
+                unsafe { pa_simple_free(handle) };
+            })
+            .context("spawn PulseAudio playback thread")?;
+
+        ready_rx
+            .await
+            .context("PulseAudio playback init interrupted")??;
+        drop(thread);
         Ok(Self {
             ring,
-            _handle: handle,
+            _handle: PaStreamHandle {
+                stopped,
+                done: done_rx,
+            },
         })
     }
 
@@ -173,114 +220,105 @@ impl CallAudioOutput {
     }
 }
 
-/// PipeWire voice call microphone capture stream emitting fixed 640-byte (20 ms) S16LE frames.
+/// PulseAudio voice call microphone capture emitting fixed 640-byte (20 ms) S16LE frames.
 pub struct CallAudioInput {
-    _handle: PwStreamHandle,
+    _handle: PaStreamHandle,
 }
 
 impl CallAudioInput {
     pub async fn start(muted: Arc<AtomicBool>) -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
         let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(32);
-        let mut accum: Vec<u8> = Vec::with_capacity(CALL_FRAME_BYTES * 2);
-        let handle = PwStreamHandle::spawn(
-            "hyperclix-call-in",
-            "HyperClix Call Microphone",
-            "hyperclix-call-capture",
-            "Capture",
-            Direction::Input,
-            move |stream| {
-                let Some(mut buffer) = stream.dequeue_buffer() else {
-                    return;
-                };
-                let Some(data) = buffer.datas_mut().first_mut() else {
-                    return;
-                };
-                let chunk_off = data.chunk().offset() as usize;
-                let chunk_size = data.chunk().size() as usize;
-                if let Some(src) = data.data() {
-                    let end = (chunk_off + chunk_size).min(src.len());
-                    if end > chunk_off {
-                        accum.extend_from_slice(&src[chunk_off..end]);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_cb = Arc::clone(&stopped);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+        let (done_tx, done_rx) = std_mpsc::channel();
+
+        let thread = thread::Builder::new()
+            .name("hyperclix-call-in".into())
+            .spawn(move || {
+                let _done = done_tx;
+                let mut ready = Some(ready_tx);
+                let handle = match open_pa_stream(PA_STREAM_RECORD, b"HyperClix Call Microphone\0".as_ptr()) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(Err(err));
+                        }
+                        return;
                     }
+                };
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Ok(()));
                 }
-                while accum.len() >= CALL_FRAME_BYTES {
-                    let mut frame: Vec<u8> = accum.drain(..CALL_FRAME_BYTES).collect();
+                let mut frame = [0u8; CALL_FRAME_BYTES];
+                while !stopped_cb.load(Ordering::Acquire) {
+                    let mut err = 0i32;
+                    // SAFETY: `handle` is a live pa_simple pointer owned by this thread;
+                    // pa_simple_read blocks until exactly CALL_FRAME_BYTES are read (~20 ms).
+                    let rc = unsafe {
+                        pa_simple_read(
+                            handle,
+                            frame.as_mut_ptr() as *mut c_void,
+                            frame.len(),
+                            &mut err,
+                        )
+                    };
+                    if rc < 0 {
+                        tracing::warn!("[call-audio] PulseAudio capture read failed: {}", pa_error(err));
+                        break;
+                    }
+                    let mut out = frame.to_vec();
                     if muted.load(Ordering::Acquire) {
-                        frame.fill(0);
+                        out.fill(0);
                     }
-                    let _ = frame_tx.try_send(frame);
+                    if frame_tx.try_send(out).is_err() {
+                        // Consumer gone; keep draining to avoid blocking PulseAudio.
+                    }
                 }
+                // SAFETY: no other thread touches `handle` after join.
+                unsafe { pa_simple_free(handle) };
+            })
+            .context("spawn PulseAudio capture thread")?;
+
+        ready_rx
+            .await
+            .context("PulseAudio capture init interrupted")??;
+        drop(thread);
+        Ok((
+            Self {
+                _handle: PaStreamHandle {
+                    stopped,
+                    done: done_rx,
+                },
             },
-        )
-        .await?;
-        Ok((Self { _handle: handle }, frame_rx))
+            frame_rx,
+        ))
     }
 }
 
-fn build_pcm_format_pod() -> Result<Vec<u8>> {
-    let mut info = AudioInfoRaw::new();
-    info.set_format(AudioFormat::S16LE);
-    info.set_rate(CALL_SAMPLE_RATE);
-    info.set_channels(CALL_CHANNELS);
-    let obj = pw::spa::pod::Object {
-        type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-        id: ParamType::EnumFormat.as_raw(),
-        properties: info.into(),
-    };
-    let mut bytes = Vec::new();
-    PodSerializer::serialize(Cursor::new(&mut bytes), &pw::spa::pod::Value::Object(obj))
-        .map_err(|err| anyhow!("serialize PipeWire audio format pod: {err:?}"))?;
-    Ok(bytes)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn run_pw_stream<F>(
-    stream_name: &str,
-    node_name: &str,
-    category: &str,
-    direction: Direction,
-    quit_rx: pw::channel::Receiver<LoopCmd>,
-    ready_tx: &mut Option<oneshot::Sender<Result<()>>>,
-    mut on_process: F,
-) -> Result<()>
-where
-    F: FnMut(&pw::stream::Stream) + 'static,
-{
-    let mainloop = pw::main_loop::MainLoopRc::new(None).context("create PipeWire mainloop")?;
-    let context =
-        pw::context::ContextRc::new(&mainloop, None).context("create PipeWire context")?;
-    let core = context.connect_rc(None).context("connect to PipeWire")?;
-    let props = properties! {
-        *pw::keys::MEDIA_TYPE => "Audio",
-        *pw::keys::MEDIA_CATEGORY => category,
-        *pw::keys::MEDIA_ROLE => "Communication",
-        *pw::keys::NODE_NAME => node_name,
-        *pw::keys::NODE_LATENCY => "320/16000",
-    };
-    let stream = StreamRc::new(core, stream_name, props)
-        .with_context(|| format!("create PipeWire stream {stream_name}"))?;
-    let _listener = stream
-        .add_local_listener::<()>()
-        .process(move |stream, _| on_process(stream))
-        .register()
-        .context("register PipeWire stream listener")?;
-    let pod_bytes = build_pcm_format_pod()?;
-    let pod = Pod::from_bytes(&pod_bytes).context("invalid PipeWire audio pod")?;
-    stream
-        .connect(
-            direction,
-            None,
-            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
-            &mut [pod],
-        )
-        .with_context(|| format!("connect PipeWire stream {stream_name}"))?;
-    let ml = mainloop.clone();
-    let _attached = quit_rx.attach(mainloop.loop_(), move |LoopCmd::Quit| {
-        let _ = stream.disconnect();
-        ml.quit();
-    });
-    if let Some(tx) = ready_tx.take() {
-        let _ = tx.send(Ok(()));
+    /// Live diagnostic against the host PulseAudio server. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn pulseaudio_call_io_live() {
+        let h_in = open_pa_stream(PA_STREAM_RECORD, b"HyperClix Call Microphone\0".as_ptr())
+            .expect("open PulseAudio capture");
+        let mut buf = [0u8; CALL_FRAME_BYTES];
+        let mut err = 0i32;
+        let rc = unsafe { pa_simple_read(h_in, buf.as_mut_ptr() as *mut c_void, buf.len(), &mut err) };
+        eprintln!("[diag] capture read rc={rc} err={err} ({})", pa_error(err));
+        unsafe { pa_simple_free(h_in) };
+        assert_eq!(rc, 0);
+
+        let h_out = open_pa_stream(PA_STREAM_PLAYBACK, b"HyperClix Call Speaker\0".as_ptr())
+            .expect("open PulseAudio playback");
+        let mut err = 0i32;
+        let rc = unsafe { pa_simple_write(h_out, buf.as_ptr() as *const c_void, buf.len(), &mut err) };
+        eprintln!("[diag] playback write rc={rc} err={err} ({})", pa_error(err));
+        unsafe { pa_simple_free(h_out) };
+        assert_eq!(rc, 0);
     }
-    mainloop.run();
-    Ok(())
 }

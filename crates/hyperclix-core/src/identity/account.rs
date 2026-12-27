@@ -344,10 +344,13 @@ impl Account {
     }
 
     /// Return an account clone with the companion `OTHER_PC(21)` identity applied
-    /// for phone/tablet peers, leaving the primary `LINUX_PC(14)` identity for
-    /// Windows peers (whose file-transfer filter requires `device_types=[11..17]`).
+    /// for tablet peers (whose `com.xiaomi.mirror:cast` gate requires type 21),
+    /// leaving the primary `LINUX_PC(14)` identity for Windows peers (file-transfer
+    /// filter `[11..17]`) and phone peers (cross-device calling's
+    /// `com.windows.phone:relayCall` / `DistAudioService` gate requires a full PC
+    /// identity; phones accept 14 for cast/mishare/clipboard as verified).
     pub fn for_peer(&self, peer_device_type: u32) -> Account {
-        if let (Some(alt), 1 | 2) = (&self.alt, peer_device_type) {
+        if let (Some(alt), 2) = (&self.alt, peer_device_type) {
             let mut out = self.clone();
             out.device_id = alt.device_id.clone();
             out.device_type = alt.device_type;

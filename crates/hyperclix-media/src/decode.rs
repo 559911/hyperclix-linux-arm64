@@ -5,6 +5,7 @@ use super::{
     audio::{AudioDecoder, audio_playback},
     audio_queue,
     pipewire::VirtualCamera,
+    v4l2_cam::V4l2Camera,
 };
 use crate::Result;
 use anyhow::{Context, ensure};
@@ -478,13 +479,50 @@ pub(super) fn decode(
     Ok(())
 }
 
+/// Virtual webcam sink: prefers a `v4l2loopback` device (visible to V4L2 apps),
+/// falls back to a PipeWire `Video/Source` stream when none is present.
+enum CameraSink {
+    V4l2(V4l2Camera),
+    PipeWire(VirtualCamera),
+}
+
+impl CameraSink {
+    fn new(name: &str, width: u32, height: u32, format: VideoPixelFormat) -> Result<Self> {
+        if let Some(cam) = V4l2Camera::new(name, width, height) {
+            return Ok(Self::V4l2(cam));
+        }
+        Ok(Self::PipeWire(VirtualCamera::new(name, width, height, format)?))
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Self::V4l2(c) => c.width,
+            Self::PipeWire(c) => c.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::V4l2(c) => c.height,
+            Self::PipeWire(c) => c.height,
+        }
+    }
+
+    fn write(&self, format: VideoPixelFormat, packed: &[u8]) {
+        match self {
+            Self::V4l2(c) => c.write(format, packed),
+            Self::PipeWire(c) => c.write(format, packed),
+        }
+    }
+}
+
 #[derive(Default)]
 struct VideoOutput {
     scaler: Option<(
         (av::format::Pixel, u32, u32),
         av::software::scaling::Context,
     )>,
-    sink: Option<VirtualCamera>,
+    sink: Option<CameraSink>,
     vcam_unavailable: bool,
 }
 
@@ -639,10 +677,10 @@ impl VideoOutput {
             if self
                 .sink
                 .as_ref()
-                .is_none_or(|s| s.width != width || s.height != height)
+                .is_none_or(|s| s.width() != width || s.height() != height)
             {
                 self.sink = None;
-                match VirtualCamera::new(name, width, height, pixel_format) {
+                match CameraSink::new(name, width, height, pixel_format) {
                     Ok(sink) => self.sink = Some(sink),
                     Err(err) => {
                         // A missing/incompatible PipeWire daemon must never abort

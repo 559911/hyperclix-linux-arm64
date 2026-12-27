@@ -39,6 +39,9 @@ pub mod service {
     pub const HYPERCONNECT_MISHARE_TRANSFER: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
     pub const CALL_RELAY_PC: &str = "com.windows.phone:relayCall";
     pub const CALL_RELAY_PHONE: &str = "com.android.phone:relayPhoneCall";
+    /// Long-lived call signaling channel published by the phone; the PC actively
+    /// opens it to establish `ring`/`transfer`/`update_call_state`/`operate` relay.
+    pub const CALL_RELAY_PHONE_LONG: &str = "com.android.phone:relayCall";
     pub const DIST_AUDIO: &str = "com.miui.audiomonitor:DistAudioService";
 
     pub const TRUST_PAIR: u32 = 16;

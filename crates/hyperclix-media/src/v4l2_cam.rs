@@ -178,9 +178,8 @@ fn cstr_bytes(arr: &[u8]) -> &[u8] {
 fn find_device() -> Option<String> {
     for idx in 0..64 {
         let path = format!("/dev/video{idx}");
-        let file = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(f) => f,
-            Err(_) => continue,
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
         };
         let mut cap = V4l2Capability::default();
         // SAFETY: cap is a valid V4l2Capability matching VIDIOC_QUERYCAP ABI.
@@ -308,8 +307,10 @@ impl Drop for V4l2Camera {
 
 fn init_device(dev: &mut Device, width: u32, height: u32) -> Result<()> {
     let size = yuv420_frame_size(width, height);
-    let mut fmt = V4l2Format::default();
-    fmt.type_ = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    let mut fmt = V4l2Format {
+        type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        ..Default::default()
+    };
     // SAFETY: first 48 bytes of fmt.fmt overlay a V4l2PixFormat; layout verified against videodev2.h.
     let pix = unsafe { &mut *(fmt.fmt.as_mut_ptr() as *mut V4l2PixFormat) };
     pix.width = width;
@@ -343,10 +344,12 @@ fn init_device(dev: &mut Device, width: u32, height: u32) -> Result<()> {
         return Err(anyhow!("VIDIOC_REQBUFS failed: {}", std::io::Error::last_os_error()));
     }
     for i in 0..req.count {
-        let mut buf = V4l2Buffer::default();
-        buf.index = i;
-        buf.type_ = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-        buf.memory = V4L2_MEMORY_MMAP;
+        let mut buf = V4l2Buffer {
+            index: i,
+            type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+            memory: V4L2_MEMORY_MMAP,
+            ..Default::default()
+        };
         // SAFETY: buf matches VIDIOC_QUERYBUF ABI (88 bytes).
         let rc = unsafe { libc::ioctl(dev.fd, VIDIOC_QUERYBUF, &mut buf) };
         if rc < 0 {
@@ -388,9 +391,11 @@ fn init_device(dev: &mut Device, width: u32, height: u32) -> Result<()> {
 }
 
 fn push_frame(dev: &mut Device, fmt: VideoPixelFormat, src: &[u8], width: u32, height: u32) {
-    let mut buf = V4l2Buffer::default();
-    buf.type_ = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-    buf.memory = V4L2_MEMORY_MMAP;
+    let mut buf = V4l2Buffer {
+        type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        memory: V4L2_MEMORY_MMAP,
+        ..Default::default()
+    };
     // SAFETY: buf matches VIDIOC_DQBUF ABI (88 bytes).
     let rc = unsafe { libc::ioctl(dev.fd, VIDIOC_DQBUF, &mut buf) };
     if rc < 0 {

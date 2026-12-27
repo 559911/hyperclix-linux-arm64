@@ -97,7 +97,7 @@ fn open_pa_stream(dir: i32, stream_name: *const c_char) -> Result<*mut c_void> {
     let handle = unsafe {
         pa_simple_new(
             std::ptr::null(),
-            b"HyperClix Call\0".as_ptr() as *const c_char,
+            c"HyperClix Call".as_ptr(),
             dir,
             std::ptr::null(),
             stream_name,
@@ -169,7 +169,7 @@ impl CallAudioOutput {
             .spawn(move || {
                 let _done = done_tx;
                 let mut ready = Some(ready_tx);
-                let handle = match open_pa_stream(PA_STREAM_PLAYBACK, b"HyperClix Call Speaker\0".as_ptr()) {
+                let handle = match open_pa_stream(PA_STREAM_PLAYBACK, c"HyperClix Call Speaker".as_ptr()) {
                     Ok(h) => h,
                     Err(err) => {
                         if let Some(tx) = ready.take() {
@@ -261,7 +261,7 @@ impl CallAudioInput {
             .spawn(move || {
                 let _done = done_tx;
                 let mut ready = Some(ready_tx);
-                let handle = match open_pa_stream(PA_STREAM_RECORD, b"HyperClix Call Microphone\0".as_ptr()) {
+                let handle = match open_pa_stream(PA_STREAM_RECORD, c"HyperClix Call Microphone".as_ptr()) {
                     Ok(h) => h,
                     Err(err) => {
                         if let Some(tx) = ready.take() {
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     #[ignore]
     fn pulseaudio_call_io_live() {
-        let h_in = open_pa_stream(PA_STREAM_RECORD, b"HyperClix Call Microphone\0".as_ptr())
+        let h_in = open_pa_stream(PA_STREAM_RECORD, c"HyperClix Call Microphone".as_ptr())
             .expect("open PulseAudio capture");
         let mut buf = [0u8; CALL_FRAME_BYTES];
         let mut err = 0i32;
@@ -337,7 +337,7 @@ mod tests {
         unsafe { pa_simple_free(h_in) };
         assert_eq!(rc, 0);
 
-        let h_out = open_pa_stream(PA_STREAM_PLAYBACK, b"HyperClix Call Speaker\0".as_ptr())
+        let h_out = open_pa_stream(PA_STREAM_PLAYBACK, c"HyperClix Call Speaker".as_ptr())
             .expect("open PulseAudio playback");
         let mut err = 0i32;
         let rc = unsafe { pa_simple_write(h_out, buf.as_ptr() as *const c_void, buf.len(), &mut err) };

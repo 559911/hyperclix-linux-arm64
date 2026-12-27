@@ -41,7 +41,9 @@ pub struct CameraPreview {
     closed: AtomicBool,
 }
 /// Releasing this guard releases the single-preview slot on drop.
-struct ActiveCamera(tokio::sync::OwnedMutexGuard<()>);
+struct ActiveCamera {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<Result<Channel>>>);
 impl Drop for AbortOnDrop {
@@ -61,7 +63,7 @@ impl CameraPreview {
     pub async fn open(session: &Session, options: CameraOptions) -> Result<Self> {
         let runtime = session.extension::<CameraRuntime>();
         let (hardware, guard) = runtime.association.acquire(session, &options).await?;
-        let claim = ActiveCamera(guard);
+        let claim = ActiveCamera { _guard: guard };
         let mut command = runtime.ensure_command(session, &options).await?;
         let mut command_rx = command.subscribe();
         let mut incoming = AbortOnDrop(if let Some(channel) = runtime.retained_p2p().await {

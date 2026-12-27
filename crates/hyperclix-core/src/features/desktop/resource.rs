@@ -102,7 +102,7 @@ impl ResourceServer {
         tls.set_min_proto_version(Some(SslVersion::TLS1_2))?;
         tls.set_certificate(&session.account().cert3)?;
         tls.set_private_key(&session.account().pkey)?;
-        tls.add_extra_chain_cert(session.account().cert2.clone())?;
+        tls.add_extra_chain_cert(session.account().cert2)?;
         tls.check_private_key()?;
         let tls = Arc::new(tls.build());
         let shared = Arc::new(Shared {

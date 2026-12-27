@@ -116,11 +116,10 @@ impl MiShare {
             &mut control,
             &mut lanes,
             &destination,
-            flat,
             request_id,
             &files,
             context,
-            is_pc,
+            ExpressOptions { flat, is_pc },
         )
         .await;
         if result.is_err() {
@@ -183,15 +182,19 @@ async fn finalize_received_file(
     bail!("too many duplicate files named `{filename}` in destination directory")
 }
 
+struct ExpressOptions {
+    flat: bool,
+    is_pc: bool,
+}
+
 async fn receive_express_task(
     control: &mut Control,
     lanes: &mut ReceiveLanes,
     destination: &Path,
-    flat: bool,
     request_id: i32,
     offer_files: &[FileInfo],
     context: &TaskContext,
-    is_pc: bool,
+    options: ExpressOptions,
 ) -> Result<TransferSummary> {
     let count = offer_files.len();
     ensure!(
@@ -211,7 +214,7 @@ async fn receive_express_task(
         "phone file manifest contains duplicate file IDs"
     );
     fs::create_dir_all(destination).await?;
-    let directory = if flat {
+    let directory = if options.flat {
         destination.to_path_buf()
     } else {
         let dir = task_directory(destination)?;
@@ -299,7 +302,7 @@ async fn receive_express_task(
             context.emit(TransferEvent::FileComplete(file.clone()));
             files.push(file);
         }
-        if is_pc {
+        if options.is_pc {
             // Windows PC Manager may finish without sending FileSendComplete.
             let _ = control
                 .wait_message_optional(TAG_COMPLETE, context, Duration::from_secs(3))
@@ -317,7 +320,7 @@ async fn receive_express_task(
     }
     .await;
     if let Err(error) = outcome {
-        if !flat && files.is_empty() {
+        if !options.flat && files.is_empty() {
             let _ = fs::remove_dir(&directory).await;
         }
         return Err(error);

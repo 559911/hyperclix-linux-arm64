@@ -323,9 +323,7 @@ impl CallController {
                 pending: &self.inner.pending,
                 method_id,
             };
-            if let Err(err) = channel.send(text.as_bytes()).await {
-                return Err(err);
-            }
+            channel.send(text.as_bytes()).await?;
             let resp = match tokio::time::timeout(Duration::from_secs(10), rx).await {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(_)) => anyhow::bail!("relayCall channel closed before phone replied"),

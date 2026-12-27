@@ -145,7 +145,7 @@ impl ScreenCommand {
                         // never falls back to its own default orientation when we send
                         // custom dimensions (a portrait-only app must not be placed in
                         // a landscape virtual display).
-                        is_portrait: (!full_phone).then(|| *height >= *width),
+                        is_portrait: (!full_phone).then_some(*height >= *width),
                         resize: (*resize).then_some(true),
                         package: Some(package.clone()),
                         width: (*width != 0).then_some(*width),

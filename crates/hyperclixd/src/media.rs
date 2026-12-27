@@ -268,10 +268,19 @@ impl HyperClixDaemon {
             }
         };
 
-        let stale = {
+        let (previous, stale) = {
             let mut st = self.state.lock().await;
             match st.sessions.get_mut(device_id) {
                 Some(active_session) if active_session.generation == expected_gen => {
+                    // Only one camera preview can be active on the phone at a
+                    // time. Close any previous camera streams for this device
+                    // before inserting the new one, otherwise the old
+                    // `CameraPreview` keeps the single preview slot locked and
+                    // switching front/back camera fails with "already open".
+                    let previous: Vec<ActiveCamera> =
+                        std::mem::take(&mut active_session.cameras)
+                            .into_values()
+                            .collect();
                     let watcher_task = self.spawn_bridge_watcher(
                         bridge.closed_watcher(),
                         stream_id.clone(),
@@ -285,11 +294,18 @@ impl HyperClixDaemon {
                             watcher_task,
                         },
                     );
-                    None
+                    (previous, None)
                 }
-                _ => Some((bridge, preview)),
+                _ => (Vec::new(), Some((bridge, preview))),
             }
         };
+        // Release the state lock before closing old streams: close_camera_rpc
+        // can wait seconds on the phone.
+        for old in previous {
+            old.watcher_task.abort();
+            let _ = old.bridge.close().await;
+            let _ = old.preview.close().await;
+        }
         if let Some((bridge, preview)) = stale {
             let _ = bridge.close().await;
             let _ = preview.close().await;

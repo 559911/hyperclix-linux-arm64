@@ -92,7 +92,14 @@ pub(super) fn has_video_parameter_set(es: &[u8], codec: crate::CameraCodec) -> b
     false
 }
 
-const RTP_IDR_COOLDOWN: Duration = Duration::from_millis(600);
+// Loss/reordering recovery IDRs are expensive (full-frame bitrate spike on an
+// already congested Wi-Fi link). Cooldown 2s avoids a "loss -> IDR -> more loss"
+// feedback loop; PLAY/initial IDRs bypass this path and remain immediate.
+const RTP_IDR_COOLDOWN: Duration = Duration::from_secs(2);
+// A gap of 1-2 sequence numbers on Wi-Fi is usually harmless reordering (e.g.
+// N+2 arriving before N/N+1, observed as "2 packets lost"). Only request a
+// recovery IDR for a genuine burst loss of >=3 packets.
+const RTP_IDR_GAP_THRESHOLD: u64 = 3;
 
 pub(super) struct RtpState {
     camera: Option<crate::camera_ts::PreviewTsDecoder>,
@@ -146,7 +153,7 @@ impl RtpState {
 
     pub(super) async fn handle_packet(&mut self, packet: &[u8], payload: &[u8]) -> Result<()> {
         let gap = self.sequence.observe(packet);
-        if gap > 0 {
+        if gap >= RTP_IDR_GAP_THRESHOLD {
             self.request_recovery_keyframe(&format!(
                 "RTP sequence gap ({gap} packets lost); requesting IDR refresh"
             ));

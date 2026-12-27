@@ -305,17 +305,31 @@ impl CallController {
         {
             let (tx, rx) = oneshot::channel();
             self.inner.pending.lock().await.insert(method_id, tx);
+            // Remove the pending entry on every exit path, including cancellation
+            // of this future while awaiting send/response (which would otherwise
+            // leak an entry and could mis-consume a stale response after id reuse).
+            struct PendingGuard<'a> {
+                pending: &'a Mutex<HashMap<u32, oneshot::Sender<RelayResponse>>>,
+                method_id: u32,
+            }
+            impl Drop for PendingGuard<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut map) = self.pending.try_lock() {
+                        map.remove(&self.method_id);
+                    }
+                }
+            }
+            let _guard = PendingGuard {
+                pending: &self.inner.pending,
+                method_id,
+            };
             if let Err(err) = channel.send(text.as_bytes()).await {
-                self.inner.pending.lock().await.remove(&method_id);
                 return Err(err);
             }
             let resp = match tokio::time::timeout(Duration::from_secs(10), rx).await {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(_)) => anyhow::bail!("relayCall channel closed before phone replied"),
-                Err(_) => {
-                    self.inner.pending.lock().await.remove(&method_id);
-                    anyhow::bail!("timed out waiting for phone relay response");
-                }
+                Err(_) => anyhow::bail!("timed out waiting for phone relay response"),
             };
             ensure!(
                 resp.code == 200,

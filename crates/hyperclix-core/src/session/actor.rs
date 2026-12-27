@@ -405,6 +405,31 @@ impl PhysicalActor {
                                 .encode(),
                             )?;
                         }
+                        // `open_channel` may time out and drop its oneshot
+                        // receiver while the LogicalConnection is still waiting
+                        // for ServiceResponse/ACK. Without cleanup, each timeout
+                        // permanently leaks a `local` id and BTreeMap entry;
+                        // after 127 timeouts allocate_local() returns None and
+                        // all future channels on this session fail.
+                        let abandoned: Vec<u32> = self
+                            .connections
+                            .iter()
+                            .filter(|(_, c)| {
+                                c.reply.as_ref().is_some_and(|r| r.is_closed())
+                                    && c.channel.is_none()
+                                    && !c.closing
+                            })
+                            .map(|(full, _)| *full)
+                            .collect();
+                        for full in abandoned {
+                            if let Some(conn) = self.connections.get(&full) {
+                                let close = command::close_frame(
+                                    conn.local, conn.remote, conn.full,
+                                );
+                                self.transport.queue(&close)?;
+                            }
+                            self.connections.remove(&full);
+                        }
                         self.retry_inbound_peer_ports();
                         if self.secondary_ready
                             && let Some(secondary) = &self.secondary

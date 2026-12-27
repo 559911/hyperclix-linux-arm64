@@ -28,6 +28,26 @@ pub fn try_acquire_ui_lock() -> Option<File> {
     Some(file)
 }
 
+/// Acquire an exclusive non-blocking lock for the single `hyperclixd` daemon.
+/// Returns `None` if another daemon instance already holds the lock. Hold the
+/// returned `File` for the entire lifetime of the daemon process.
+pub fn try_acquire_daemon_lock() -> Option<File> {
+    let lock_path = paths::daemon_lock_path();
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 /// Probe whether a `hyperclix-ui` instance currently holds the single-instance lock.
 pub fn is_ui_running() -> bool {
     let Ok(file) = OpenOptions::new().read(true).open(paths::ui_lock_path()) else {

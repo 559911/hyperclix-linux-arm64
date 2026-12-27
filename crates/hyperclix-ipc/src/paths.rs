@@ -71,6 +71,12 @@ pub fn ui_lock_path() -> PathBuf {
         .unwrap_or_else(|| state_dir().join("ui.lock"))
 }
 
+pub fn daemon_lock_path() -> PathBuf {
+    BaseDirs::new()
+        .and_then(|b| b.runtime_dir().map(|d| d.join("hyperclixd.lock")))
+        .unwrap_or_else(|| state_dir().join("daemon.lock"))
+}
+
 fn lookup_path_var(name: &str) -> Result<Option<Cow<'static, str>>, anyhow::Error> {
     if let Ok(val) = std::env::var(name)
         && !val.is_empty()

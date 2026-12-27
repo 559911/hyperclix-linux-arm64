@@ -67,6 +67,18 @@ async fn main() -> Result<()> {
         "HyperClix started"
     );
 
+    // Single-instance mutex: systemd --user and the UI's `ensure_daemon()` can
+    // both spawn `hyperclixd` at nearly the same time. Without a cross-process
+    // lock, the loser still registers on D-Bus and loops forever trying to bind
+    // the LAN inbound port, burning CPU and spamming mDNS/listener logs.
+    let _daemon_lock = match hyperclix_ipc::process::try_acquire_daemon_lock() {
+        Some(lock) => lock,
+        None => {
+            tracing::info!("[hyperclixd] another daemon instance already holds the lock; exiting");
+            return Ok(());
+        }
+    };
+
     let bus = Connection::session()
         .await
         .context("failed to connect to Session D-Bus")?;

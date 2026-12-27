@@ -38,7 +38,11 @@ pub(super) async fn metadata_exchange(
         // first-frame latency; re-sending the same action id is idempotent.
         Duration::from_millis(600)
     } else {
-        timeout + Duration::from_secs(3600)
+        // action=6/8 (SETDEFAULT etc.) also travel over a freshly-opened SDK
+        // channel that can drop the first packet. A period of `timeout + 3600s`
+        // effectively disabled retry and made a single dropped packet stall the
+        // entire camera open for the full timeout (60s).
+        Duration::from_millis(800)
     };
     let mut resend =
         tokio::time::interval_at(tokio::time::Instant::now() + resend_period, resend_period);
@@ -163,7 +167,7 @@ pub(super) async fn rpc_exchange(
     channel.send(&bytes).await?;
     // A freshly opened command channel can drop its first JSON-RPC request
     // (same race as hardware metadata action=4). Resend until the peer answers.
-    let resend_period = Duration::from_millis(1500);
+    let resend_period = Duration::from_millis(600);
     let mut resend = tokio::time::interval_at(
         tokio::time::Instant::now() + resend_period,
         resend_period,

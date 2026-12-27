@@ -120,7 +120,9 @@ pub(super) async fn wfd(
     let mut rtcp_buf = vec![0; 2048];
     let mut last_rtcp_rr = std::time::Instant::now();
     const RTCP_RR_INTERVAL: Duration = Duration::from_secs(2);
-    const RTSP_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+    // IDR requests are advisory; a stalled phone RTSP window must not block the
+    // RTP/RTCP receive loop for long.
+    const RTSP_SEND_TIMEOUT: Duration = Duration::from_secs(1);
     let mut udp_err_streak = 0u32;
     let result = async {
     loop {

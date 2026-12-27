@@ -47,11 +47,16 @@ impl HyperClixDaemon {
             prev.close(hub.as_ref()).await;
         }
 
-        let rejected = {
+        let (rejected, displaced) = {
             let mut st = self.state.lock().await;
             if is_connect_cancelled(cancelled, target_key, connect_seq, &st) {
-                Some(session)
+                (Some(session), None)
             } else {
+                // Two concurrent attach_session calls for the same device can
+                // race while the first awaits `prev.close()` with the lock
+                // released. Take and close any session already installed by
+                // the other call so we never overwrite a live generation.
+                let displaced = st.take_session_if(&device_id, None);
                 let generation = st.alloc_generation();
                 let watcher = self.spawn_session_watcher(&session, device_id.clone(), generation);
                 let (recv_stop, recv_stopped) = watch::channel(false);
@@ -87,9 +92,12 @@ impl HyperClixDaemon {
                         session_watcher: watcher,
                     }),
                 );
-                None
+                (None, displaced)
             }
         };
+        if let Some(displaced) = displaced {
+            displaced.close(hub.as_ref()).await;
+        }
         if let Some(session) = rejected {
             let _ = session.close().await;
             return Err(anyhow::anyhow!("connection cancelled"));
@@ -111,6 +119,7 @@ impl HyperClixDaemon {
         my_generation: u64,
     ) -> AbortHandle {
         let daemon = self.clone();
+        let session = session.clone();
         let mut events = session.events();
         tokio::spawn(async move {
             loop {
@@ -140,7 +149,22 @@ impl HyperClixDaemon {
                         }
                         break;
                     }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // A burst of Phase/Networking events can evict the single
+                        // `Disconnected` event from the broadcast ring. If the
+                        // session is already Closed, tear down anyway; otherwise
+                        // the watcher would linger forever holding a strong Arc
+                        // to the daemon and keep the dead ActiveSession alive.
+                        if session.state() == hyperclix_core::SessionState::Closed {
+                            let d = daemon.clone();
+                            let dev = device_id.clone();
+                            tokio::spawn(async move {
+                                d.teardown_session_if(&dev, Some(my_generation)).await;
+                            });
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         let d = daemon.clone();
                         let dev = device_id.clone();

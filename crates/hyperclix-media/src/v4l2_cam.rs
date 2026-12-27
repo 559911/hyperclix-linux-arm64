@@ -72,17 +72,23 @@ struct V4l2PixFormat {
     xfer_func: u32,
 }
 
-#[repr(C)]
+/// Matches C `struct v4l2_format`: `u32 type`, 4 bytes padding, then a 200-byte
+/// union at offset 8 (aligned to 8 due to pointer members in `v4l2_window`),
+/// total 208 bytes. A plain `[u8; 204]` after `type_` would put `fmt` at offset 4
+/// with align 4, shifting every `pix` field by 4 bytes on the kernel ABI.
+#[repr(C, align(8))]
 struct V4l2Format {
     type_: u32,
-    fmt: [u8; 204],
+    _pad: [u8; 4],
+    fmt: [u8; 200],
 }
 
 impl Default for V4l2Format {
     fn default() -> Self {
         Self {
             type_: 0,
-            fmt: [0u8; 204],
+            _pad: [0u8; 4],
+            fmt: [0u8; 200],
         }
     }
 }
@@ -445,6 +451,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<V4l2Capability>(), 104);
         assert_eq!(std::mem::size_of::<V4l2PixFormat>(), 48);
         assert_eq!(std::mem::size_of::<V4l2Format>(), 208);
+        assert_eq!(std::mem::align_of::<V4l2Format>(), 8);
+        assert_eq!(std::mem::offset_of!(V4l2Format, fmt), 8);
         assert_eq!(std::mem::size_of::<V4l2RequestBuffers>(), 20);
         assert_eq!(std::mem::size_of::<V4l2Buffer>(), 88);
     }

@@ -57,23 +57,15 @@
 
 本项目为个人适配与修复记录，非官方上游分支；上游商标与版权归原作者所有，详见 `LICENSE` 与 `THIRD-PARTY-LICENSES.txt`。
 
-### 稳定性与资源治理（全面审计修复，续）
-- `session/actor/sdk.rs`：SDK 分片重组加 `count<=4096`/`index<count`/64MiB 字节上限/5s 陈旧清理，并对畸形分片头、解密失败、缺失分片改为丢弃+告警而非终止通道（根因级防御 OOM）。
-- `session/actor/receive/mod.rs`、`transport/lan.rs`、`session/actor/sdk.rs`：畸形 mesh/Physical/Logical/DataFrame 与非法 KCP 数据报降级为告警丢弃，避免单个坏包打死整个物理会话。
-- `messages/mirror.rs::FrameDecoder::feed`：帧长与累积缓冲双上限，超限即清空缓冲以恢复（附单测）。
-- `wire.rs::mesh`：加 debug 断言守护 u16 长度不变式。
-- `call_audio/codec.rs::AudioTsDemuxer`、`camera_ts.rs::PreviewTsDecoder`：pending 缓冲 64KiB 上限 + 0x47 同步重搜，防非对齐 RTP 流无界增长与永久失步（附单测）。
-- `pipewire.rs::VirtualCamera::write`：用 `frame_pending` 原子标志合并帧通知，队列上限 1 条。
-- `wfd/mod.rs`：IDR 关键帧发送超时/失败仅告警不终止投屏；RTP/RTCP 连续 recv 错误加退避与上限退出。
-- `call_audio/pw_io.rs`：`CancelStop` 取消守卫，异步 `start()` 被 abort 时置位 `stopped` 防止 OS 线程与 PulseAudio 流泄漏。
-- `features/calling/mod.rs::send_via_phone_channel`：所有退出路径均关闭短时 SDK channel。
-- `hyperclixd/src/clipboard/mod.rs::EchoTracker`：仅清理已观测项，避免乱序回声导致旧内容复活。
-- `hyperclixd/src/lan_services.rs`：被动 peer 加 token 身份与 32 并发上限，防止旧 accept 任务误删新会话与伪造源无界增长。
-- `crates/hyperclix-ui/src/daemon.rs` + `commands/mod.rs`：daemon 重启 owner 消失时复位 `forwarder_started` 并退出旧 forwarder，修复重启后 UI 永久收不到 D-Bus 信号。
-- `ui/src/views/viewer/useViewerStream.ts`：onmessage 开头检查 `disposed`，避免卸载后排队帧创建孤立 WebGL renderer；`CameraView.tsx` 清理打开预览计时器。
-- `call_audio/sink.rs`：RTSP `sent` CSeq 表裁剪与 OPTIONS 去重；`messages/upgrade.rs`：P2P 角色 u64→u32 用 try_from 防截断误判。
+### 单实例互斥与深度加固（r4）
+- **daemon 单实例 flock 互斥**：`hyperclix-ipc` 新增 `daemon_lock_path()`/`try_acquire_daemon_lock()`，`hyperclixd` 启动时在 `request_name` 前获取 `/run/user/<uid>/hyperclixd.lock` 排他锁，抢不到立即退出。修复 systemd --user 与 UI `ensure_daemon()` 竞争启动导致双 daemon 实例：抢不到端口的实例每 3s 重启 LAN listener、刷屏 mDNS、占 CPU 并分裂会话（实测 660 次重启、4083 行日志），是应用接力/摄像头/投屏体验异常的共同根因。
+- **V4L2 ABI 对齐**：`V4l2Format` 改 `#[repr(C, align(8))]` + 4 字节 padding + `fmt[200]`，修正 `offsetof(fmt)` 4→8 与 C `struct v4l2_format` 一致（附对齐/偏移断言）。
+- **投屏 IDR 风暴抑制**：RTP 恢复关键帧触发阈值 `gap>0`→`>=3`、冷却 600ms→2s、IDR RTSP 发送超时 5s→1s，避免 Wi-Fi 乱序触发 IDR 正反馈卡顿。
+- **摄像头切换加速**：action=6/8 硬件查询重发周期由 `timeout+3600s`（等于禁用）改 800ms、JSON-RPC 重发 1500ms→600ms；打开新预览前关闭同设备旧 camera 流，避免单预览槽锁误报「already open」。
+- **会话生命周期**：`broadcast::Lagged` 时检查 `SessionState::Closed` 触发回收，防幽灵会话；`attach_session` 重获锁后 take+close 被顶替 generation，防 TOCTOU 泄漏；tick 清理 `reply.is_closed()` 的悬挂 LogicalConnection，防耗尽 local id；`send_on_relay` pending 加 RAII guard，防取消泄漏。
+- **模糊测试**：`crates/hyperclix-proto/tests/fuzz_decode.rs` 对 20 个解码器喂 5300+ 畸形/随机输入，零 panic（回归保护）。
 
 ## 验证
-- `cargo test --release --offline --workspace`：121 项单测全部通过（含新增分片/TS 重同步/解码恢复回归测试）。
+- `cargo test --release --offline --workspace`：122 项单测全部通过（含模糊测试、V4L2 ABI、解码恢复等）。
 - `cargo build --release -p hyperclixd -p hyperclix-ui` + `npm run build`：通过。
-- 实际部署：三路 LAN 会话自连、`CheckEnvironment` 全绿、投屏 cast `status=0`、`status=3` 归零，日志无实质告警。
+- 实际部署：单实例锁生效（LAN listener 0 重启、mDNS 1 次、daemon 唯一 PID）、手机与 Windows 三路中两路 LAN link active、投屏 cast `status=0`、零实质告警。
